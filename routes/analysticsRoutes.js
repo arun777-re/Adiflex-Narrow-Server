@@ -1,26 +1,14 @@
 import express from "express";
 
-import {
-  getAnalyticsSummaryController,
-  getOrdersAnalyticsController,
-  getSalesAnalyticsController,
-} from "../controller/analyticsController.js";
+
+import { getAllOverView } from "../controller/sql/analytics.controller.js";
 
 const router = express.Router();
 
 router.get(
-  "/summary",
-  getAnalyticsSummaryController
+  "/overview",
+  getAllOverView,
 );
 
-router.get(
-  "/orders",
-  getOrdersAnalyticsController
-);
-
-router.get(
-  "/sales",
-  getSalesAnalyticsController
-);
 
 export default router;

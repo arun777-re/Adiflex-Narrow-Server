@@ -15,82 +15,65 @@ import { reserveFinishedGoodsStock } from "./fg.service.js";
 
 export const getSalesOrdersService = async () => {
   const query = `
-  SELECT
-    so.id,
-    so.so_no,
-    so.order_date,
-    si.sku_code AS skucode,
-    si.manufactured_qty,
-    si.total_wastage_qty,
-    si.dispatched_qty,
-    so.customer,
+    SELECT
+      so.id,
+      so.so_no,
+      so.order_date,
+      si.sku_code AS skucode,
+      si.manufactured_qty,
+      si.total_wastage_qty,
+      si.dispatched_qty,
+      so.customer,
 
-    si.item_name AS product_name,
+      si.item_name AS product_name,
 
-    so.order_type,
-    so.route,
-    so.party_po,
-    si.id AS sales_items_id,
-    si.division,
+      so.order_type,
+      so.route,
+      so.party_po,
+      si.id AS sales_items_id,
+      si.division,
 
-    si.item_qty AS so_qty,
-    si.item_unit AS unit,
-    si.item_qty_meter AS so_qty_in_meter,
+      si.item_qty AS so_qty,
+      si.item_unit AS unit,
+      si.item_qty_meter AS so_qty_in_meter,
 
-    si.item_rate AS standard_rate,
-    si.rate_adjustment,
-    si.final_rate,
+      si.item_rate AS standard_rate,
+      si.rate_adjustment,
+      si.final_rate,
 
-    si.opening_fg_qty,
-    si.production_qty,
+      si.opening_fg_qty,
+      si.production_qty,
+      si.cancelled_qty,
 
-    NULL AS job_work,
-    si.dispatched_qty,
+      NULL AS job_work,
 
-    so.order_received_by,
+      so.order_received_by,
 
-    so.overall_status AS status,
+      so.overall_status AS status,
 
-    so.billing_location,
-    so.shipping_location,
+      so.billing_location,
+      so.shipping_location,
 
-    so.order_amount,
-    so.committed_date
+      so.order_amount,
+      so.committed_date,
 
-  FROM sales_orders so
+      so.cancelled_at,
+      so.cancelled_by,
+      so.cancellation_reason
 
-  LEFT JOIN sales_items si
-    ON si.sales_order_id = so.id
+    FROM sales_orders so
 
-  WHERE so.overall_status <> 'Cancelled'
+    LEFT JOIN sales_items si
+      ON si.sales_order_id = so.id
 
-  ORDER BY so.order_date DESC, so.id DESC
-`;
+    WHERE so.overall_status <> 'Cancelled'
+
+    ORDER BY so.order_date DESC, so.id DESC
+  `;
 
   const { rows } = await pool.query(query);
 
   return rows;
-};
-
-export const cancelSalesOrderService = async (soNo) => {
-  try {
-    const query = `
-        UPDATE sales_orders
-        SET status = 'Cancelled'
-        WHERE so_no = $1
-        RETURNING id,so_no,status`;
-    const rows = await pool.query(query, [soNo]);
-
-    if (rows.length === 0) {
-      const error = new Error(`Sales order with so_no ${soNo} not found.`);
-      error.statusCode = 404;
-      throw error;
-    }
-    return rows[0];
-  } catch (error) {
-    console.error("Error cancelling sales order:", error);
-    throw error;
-  }
 };
 
 // update sales order service
@@ -1588,5 +1571,560 @@ export const createSalesOrderService = async (req) => {
     if (client) {
       client.release();
     }
+  }
+};
+
+// =====================================================
+// HELPERS
+// =====================================================
+
+const createCancellationError = (statusCode, message) => {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+};
+
+const CANCELLATION_STAGE_ORDER = [
+  "JOB_WORK",
+  "WARPING",
+  "FILLING",
+  "MACHINE",
+  "FINISHING",
+  "QUALITY",
+  "ROLLING",
+  "PACKING",
+];
+
+export const createCancellationRequestService = async ({ payload, user }) => {
+  const { reasonCode, reason, remarks = "", items = [] } = payload || {};
+
+  if (!Array.isArray(items) || items.length !== 1) {
+    throw createCancellationError(
+      400,
+      "Please cancel one Sales Order item at a time.",
+    );
+  }
+
+  const itemPayload = items[0] || {};
+  const salesOrderId = Number(itemPayload.salesOrderId);
+  const itemId = Number(itemPayload.salesItemId);
+  const requestedQty = Number(itemPayload.cancelledQtyMeter);
+  const cancelledBy = String(itemPayload.cancelled_by).trim().toUpperCase();
+
+  if (!Number.isInteger(salesOrderId) || salesOrderId <= 0) {
+    throw createCancellationError(400, "Valid Sales Order ID is required.");
+  }
+
+  if (!Number.isInteger(itemId) || itemId <= 0) {
+    throw createCancellationError(400, "Valid Sales Item ID is required.");
+  }
+
+  if (!Number.isFinite(requestedQty) || requestedQty <= 0) {
+    throw createCancellationError(
+      400,
+      "Cancellation quantity must be greater than zero.",
+    );
+  }
+
+  if (!reasonCode || !String(reasonCode).trim()) {
+    throw createCancellationError(400, "Cancellation reason code is required.");
+  }
+
+  if (!reason || !String(reason).trim()) {
+    throw createCancellationError(400, "Cancellation reason is required.");
+  }
+  if (!cancelledBy || !String(cancelledBy).trim()) {
+    throw createCancellationError(400, "Cancellation person name is required.");
+  }
+
+  const client = await pool.connect();
+  let transactionStarted = false;
+
+  try {
+    await client.query("BEGIN");
+    transactionStarted = true;
+
+    // 1. Lock Sales Order.
+    const orderResult = await client.query(
+      `
+        SELECT id, so_no, order_type, overall_status
+        FROM sales_orders
+        WHERE id = $1
+        FOR UPDATE
+      `,
+      [salesOrderId],
+    );
+
+    if (!orderResult.rowCount) {
+      throw createCancellationError(404, "Sales Order not found.");
+    }
+
+    const salesOrder = orderResult.rows[0];
+
+    if (salesOrder.order_type !== "CUSTOMER") {
+      throw createCancellationError(
+        400,
+        "Only CUSTOMER Sales Orders can be cancelled.",
+      );
+    }
+
+    // 2. Lock Sales Item.
+    const itemResult = await client.query(
+      `
+        SELECT
+          id,
+          sales_order_id,
+          sku_code,
+          item_qty_meter,
+          manufactured_qty,
+          dispatched_qty,
+          cancelled_qty
+        FROM sales_items
+        WHERE id = $1
+          AND sales_order_id = $2
+        FOR UPDATE
+      `,
+      [itemId, salesOrderId],
+    );
+
+    if (!itemResult.rowCount) {
+      throw createCancellationError(
+        404,
+        "Sales Item does not belong to this Sales Order.",
+      );
+    }
+
+    const salesItem = itemResult.rows[0];
+
+    const orderedQty = Number(salesItem.item_qty_meter || 0);
+    const dispatchedQty = Number(salesItem.dispatched_qty || 0);
+    const alreadyCancelledQty = Number(salesItem.cancelled_qty || 0);
+
+    // 3. Lock production cycles.
+    const productionResult = await client.query(
+      `
+        SELECT
+          id,
+          cycle_id,
+          production_target_qty,
+          actual_cycle_production_qty,
+          total_production_qty,
+          cycle_remaining_production_qty,
+          order_type,
+          status
+        FROM production_master
+        WHERE sales_order_id = $1
+          AND so_no = $2
+          AND sku_code = $3
+        ORDER BY created_at, id
+        FOR UPDATE
+      `,
+      [salesOrderId, salesOrder.so_no, salesItem.sku_code],
+    );
+
+    const cycles = [];
+
+    let packedQty = 0;
+    let startedProductionQty = 0;
+
+    for (const cycle of productionResult.rows) {
+      const stageResult = await client.query(
+        `
+          SELECT
+            id,
+            stage_code,
+            input_qty,
+            accepted_qty,
+            released_qty,
+            wastage_qty,
+            remaining_qty,
+            pending_input_qty,
+            processed_qty,
+            status,
+            started_at,
+            completed_at
+          FROM production_stage_runs
+          WHERE production_process_id = $1
+          ORDER BY id
+          FOR UPDATE
+        `,
+        [cycle.id],
+      );
+
+      const stages = stageResult.rows.map((stage) => {
+        const accepted = Number(stage.accepted_qty || 0);
+        const released = Number(stage.released_qty || 0);
+
+        const remaining =
+          stage.remaining_qty !== null && stage.remaining_qty !== undefined
+            ? Math.max(Number(stage.remaining_qty || 0), 0)
+            : Math.max(accepted - released, 0);
+
+        const pending =
+          stage.pending_input_qty !== null &&
+          stage.pending_input_qty !== undefined
+            ? Math.max(Number(stage.pending_input_qty || 0), 0)
+            : Math.max(Number(stage.input_qty || 0) - accepted, 0);
+
+        return {
+          ...stage,
+          remainingQty: remaining,
+          pendingInputQty: pending,
+        };
+      });
+
+      const stageStarted = stages.some((stage) => {
+        const status = String(stage.status || "").toUpperCase();
+
+        return Boolean(
+          stage.started_at ||
+          stage.completed_at ||
+          Number(stage.processed_qty || 0) > 0 ||
+          Number(stage.accepted_qty || 0) > 0 ||
+          Number(stage.released_qty || 0) > 0 ||
+          Number(stage.wastage_qty || 0) > 0 ||
+          ["IN_PROGRESS", "PARTIALLY_RELEASED", "COMPLETED"].includes(status),
+        );
+      });
+
+      const allocatedQty = Number(cycle.actual_cycle_production_qty || 0);
+
+      const isStarted = allocatedQty > 0 || stageStarted;
+      const cyclePackedQty = Number(cycle.total_production_qty || 0);
+
+      packedQty += cyclePackedQty;
+
+      if (isStarted) {
+        startedProductionQty += allocatedQty;
+
+        cycles.push({
+          ...cycle,
+          stages,
+          isStarted: true,
+          allocatedQty:
+            allocatedQty || Number(cycle.production_target_qty || 0),
+          wipQty: stages.reduce((sum, stage) => sum + stage.remainingQty, 0),
+        });
+      } else {
+        cycles.push({
+          ...cycle,
+          stages,
+          isStarted: false,
+          allocatedQty: 0,
+          wipQty: 0,
+        });
+      }
+    }
+
+    // Packed production cannot be cancelled.
+    // Dispatched quantity may already be included in packed quantity,
+    // so use the greater value instead of adding both.
+    const protectedQty = Math.max(packedQty, dispatchedQty);
+
+    const cancellableQty = Math.max(
+      orderedQty - alreadyCancelledQty - protectedQty,
+      0,
+    );
+
+    if (requestedQty > cancellableQty + 0.001) {
+      throw createCancellationError(
+        400,
+        `Requested cancellation ${requestedQty}m exceeds cancellable quantity ${cancellableQty}m. Packed: ${packedQty}m, dispatched: ${dispatchedQty}m, already cancelled: ${alreadyCancelledQty}m.`,
+      );
+    }
+
+    let remainingToCancel = requestedQty;
+
+    const cancelledCycles = [];
+    const adjustedCycles = [];
+
+    let totalCancelledFromWip = 0;
+    let totalCancelledFromPendingCycles = 0;
+
+    // 4. Started cycles become INTERNAL.
+    // Their existing WIP must remain untouched.
+    // It will be completed as internal production and added to FG.
+
+    for (const cycle of cycles.filter((item) => item.isStarted)) {
+      await client.query(
+        `
+      UPDATE production_master
+      SET
+        order_type = 'INTERNAL',
+        updated_at = NOW()
+      WHERE id = $1
+    `,
+        [cycle.id],
+      );
+
+      // Started cycle ko INTERNAL convert karo.
+      // Existing stage quantities aur production history ko touch nahi karna.
+
+      if (isStarted) {
+        await client.query(
+          `
+      UPDATE production_master
+      SET order_type = 'INTERNAL'
+      WHERE id = $1
+    `,
+          [cycle.id],
+        );
+
+        adjustedCycles.push({
+          cycleId: cycle.cycleId,
+          convertedToInternal: true,
+          internalizedQty: 0,
+          existingWipQty: null,
+        });
+
+        // IMPORTANT:
+        // Started cycle ka WIP cancellation quantity se subtract nahi hoga.
+        // WIP normal production flow se complete hokar FG mein jayega.
+        continue;
+      }
+    }
+
+    // 5. Cancel unstarted production cycles with whatever quantity
+    // remains after started-cycle WIP has been reduced.
+    for (const cycle of cycles.filter((item) => !item.isStarted)) {
+      if (remainingToCancel <= 0.001) break;
+
+      const targetQty = Number(cycle.production_target_qty || 0);
+      if (targetQty <= 0) continue;
+
+      const cancelQty = Math.min(targetQty, remainingToCancel);
+      const newTargetQty = Math.max(targetQty - cancelQty, 0);
+
+      if (newTargetQty <= 0.001) {
+        await client.query(
+          `
+            UPDATE production_master
+            SET
+              production_target_qty = 0,
+              actual_cycle_production_qty = 0,
+              cycle_remaining_production_qty = 0,
+              status = 'CANCELLED',
+              updated_at = NOW()
+            WHERE id = $1
+          `,
+          [cycle.id],
+        );
+
+        await client.query(
+          `
+            UPDATE production_stage_runs
+            SET
+              status = 'CANCELLED',
+              remaining_qty = 0,
+              pending_input_qty = 0,
+              updated_at = NOW()
+            WHERE production_process_id = $1
+              AND UPPER(COALESCE(status, 'PENDING')) = 'PENDING'
+          `,
+          [cycle.id],
+        );
+
+        cancelledCycles.push(cycle.cycle_id);
+      } else {
+        await client.query(
+          `
+            UPDATE production_master
+            SET
+              production_target_qty = $2,
+              cycle_remaining_production_qty = $2,
+              updated_at = NOW()
+            WHERE id = $1
+          `,
+          [cycle.id, newTargetQty],
+        );
+
+        adjustedCycles.push({
+          cycleId: cycle.cycle_id,
+          cancelledFromPendingCycle: cancelQty,
+          previousTarget: targetQty,
+          newTarget: newTargetQty,
+        });
+      }
+
+      totalCancelledFromPendingCycles += cancelQty;
+      remainingToCancel -= cancelQty;
+    }
+
+    // 6. Release FG reservations only for the cancellation quantity
+    // that was NOT absorbed by production WIP or pending cycles.
+    const reservationResult = await client.query(
+      `
+        SELECT
+          id,
+          finished_goods_id,
+          remaining_reserved_qty_meter
+        FROM fg_stock_reservations
+        WHERE sales_item_id = $1
+          AND COALESCE(remaining_reserved_qty_meter, 0) > 0
+        ORDER BY reserved_at, id
+        FOR UPDATE
+      `,
+      [salesItem.id],
+    );
+
+    let reservationReleaseRemaining = Math.max(remainingToCancel, 0);
+    let totalReleasedFromReservations = 0;
+
+    for (const reservation of reservationResult.rows) {
+      if (reservationReleaseRemaining <= 0.001) break;
+
+      const remainingReserved = Number(
+        reservation.remaining_reserved_qty_meter || 0,
+      );
+
+      const releaseQty = Math.min(
+        remainingReserved,
+        reservationReleaseRemaining,
+      );
+
+      if (releaseQty <= 0.001) continue;
+
+      await client.query(
+        `
+          UPDATE fg_stock_reservations
+          SET
+            released_qty_meter =
+              COALESCE(released_qty_meter, 0) + $2,
+            remaining_reserved_qty_meter =
+              GREATEST(COALESCE(remaining_reserved_qty_meter, 0) - $2, 0),
+            status = CASE
+              WHEN COALESCE(remaining_reserved_qty_meter, 0) - $2 <= 0.001
+                THEN 'RELEASED'
+              ELSE status
+            END,
+            updated_at = NOW()
+          WHERE id = $1
+        `,
+        [reservation.id, releaseQty],
+      );
+
+      await client.query(
+        `
+          UPDATE finished_goods
+          SET
+            reserved_qty_meter =
+              GREATEST(COALESCE(reserved_qty_meter, 0) - $2, 0),
+            available_qty_meter =
+              COALESCE(available_qty_meter, 0) + $2,
+            updated_at = NOW()
+          WHERE id = $1
+        `,
+        [reservation.finished_goods_id, releaseQty],
+      );
+
+      reservationReleaseRemaining -= releaseQty;
+      totalReleasedFromReservations += releaseQty;
+    }
+
+    const unallocatedCancelledQty = Math.max(reservationReleaseRemaining, 0);
+
+    // 7. Update Sales Item.
+    await client.query(
+      `
+        UPDATE sales_items
+        SET
+          cancelled_qty = COALESCE(cancelled_qty, 0) + $2,
+          updated_at = NOW()
+        WHERE id = $1
+      `,
+      [salesItem.id, requestedQty],
+    );
+
+    // 8. Save cancellation details.
+    await client.query(
+      `
+    UPDATE sales_orders
+    SET
+      cancelled_at = NOW(),
+      cancelled_by = $2,
+      cancelled_by_name = $3,
+      cancellation_reason = $4,
+      updated_at = NOW()
+    WHERE id = $1
+  `,
+      [
+        salesOrderId,
+        user?.id || null,
+        cancelledByName,
+        `${String(reasonCode).trim()}: ${String(reason).trim()}${
+          remarks ? ` | ${String(remarks).trim()}` : ""
+        }`,
+      ],
+    );
+
+    // 9. Close the Sales Order only when every item is dispatched
+    // or cancelled. Packed but undispatched quantity is not treated
+    // as dispatched here.
+    const orderItemsResult = await client.query(
+      `
+        SELECT
+          item_qty_meter,
+          dispatched_qty,
+          cancelled_qty
+        FROM sales_items
+        WHERE sales_order_id = $1
+      `,
+      [salesOrderId],
+    );
+
+    const allItemsClosed = orderItemsResult.rows.every((item) => {
+      const itemQty = Number(item.item_qty_meter || 0);
+      const dispatched = Number(item.dispatched_qty || 0);
+      const cancelled = Number(item.cancelled_qty || 0);
+
+      return dispatched + cancelled >= itemQty - 0.001;
+    });
+
+    if (allItemsClosed) {
+      await client.query(
+        `
+          UPDATE sales_orders
+          SET
+            overall_status = 'Cancelled',
+            updated_at = NOW()
+          WHERE id = $1
+        `,
+        [salesOrderId],
+      );
+    }
+
+    await client.query("COMMIT");
+    transactionStarted = false;
+
+    return {
+      success: true,
+      message: "Sales Order item cancelled successfully.",
+      salesOrderId,
+      salesOrderNo: salesOrder.so_no,
+      salesItemId: salesItem.id,
+      skuCode: salesItem.sku_code,
+      cancelledQtyMeter: requestedQty,
+      packedQty,
+      startedProductionQty,
+      cancelledFromWip: totalCancelledFromWip,
+      cancelledFromPendingCycles: totalCancelledFromPendingCycles,
+      cancelledCycles,
+      adjustedCycles,
+      releasedReservationQty: totalReleasedFromReservations,
+      unallocatedCancelledQty,
+      orderStatus: allItemsClosed ? "Cancelled" : salesOrder.overall_status,
+    };
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Cancellation rollback failed:", rollbackError);
+      }
+    }
+
+    throw error;
+  } finally {
+    client.release();
   }
 };

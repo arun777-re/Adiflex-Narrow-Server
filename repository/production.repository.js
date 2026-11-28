@@ -400,14 +400,34 @@ export const findProductionForUpdate = (client, productionId) =>
     [productionId],
   );
 
-export const findTotalTarget = (client, soNo, skuCode) =>
+// export const findTotalTarget = (client, soNo, skuCode) =>
+//   client.query(
+//     `
+//       SELECT MAX(production_target_qty) AS target_qty
+//       FROM production_master
+//       WHERE so_no = $1 AND sku_code = $2
+//     `,
+//     [soNo, skuCode],
+//   );
+  export const findTotalTarget = (client, soNo, skuCode) =>
   client.query(
     `
-      SELECT MAX(production_target_qty) AS target_qty
-      FROM production_master
-      WHERE so_no = $1 AND sku_code = $2
+      SELECT
+        GREATEST(
+          COALESCE(MAX(pm.production_target_qty), 0)
+          - COALESCE(MAX(si.cancelled_qty), 0),
+          0
+        ) AS target_qty
+      FROM production_master pm
+      JOIN sales_orders so
+        ON so.so_no = pm.so_no
+      JOIN sales_items si
+        ON si.sales_order_id = so.id
+       AND si.sku_code = pm.sku_code
+      WHERE pm.so_no = $1
+        AND pm.sku_code = $2
     `,
-    [soNo, skuCode],
+    [soNo, skuCode]
   );
 
 export const findStagesForUpdate = (client, productionId) =>
@@ -427,18 +447,34 @@ export const findStagesForUpdate = (client, productionId) =>
     [productionId],
   );
 
-export const findAllocatedQuantity = (client, soNo, skuCode) =>
+// export const findAllocatedQuantity = (client, soNo, skuCode) =>
+//   client.query(
+//     `
+//       SELECT COALESCE(
+//         SUM(actual_cycle_production_qty),
+//         0
+//       ) AS allocated_qty
+//       FROM production_master
+//       WHERE so_no = $1
+//         AND sku_code = $2
+//     `,
+//     [soNo, skuCode],
+//   );
+
+  export const findAllocatedQuantity = (client, soNo, skuCode) =>
   client.query(
     `
-      SELECT COALESCE(
-        SUM(actual_cycle_production_qty),
-        0
-      ) AS allocated_qty
+      SELECT
+        COALESCE(
+          SUM(actual_cycle_production_qty),
+          0
+        ) AS allocated_qty
       FROM production_master
       WHERE so_no = $1
         AND sku_code = $2
+        AND order_type = 'CUSTOMER'
     `,
-    [soNo, skuCode],
+    [soNo, skuCode]
   );
 
 export const updateAllStagesQuantity = (

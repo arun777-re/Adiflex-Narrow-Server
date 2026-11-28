@@ -1,8 +1,8 @@
 import {
   getSalesOrdersService,
-  cancelSalesOrderService,
   updateSalesOrderService,
   createSalesOrderService,
+  createCancellationRequestService,
 } from "../../services/sql/salesOrder.service.js";
 import { sendResponse } from "../../helpers/sql/global.helper.js";
 
@@ -32,27 +32,28 @@ console.log("orders sss s s s s s  s",orders);
 
 export const cancelSalesOrderController = async (req, res) => {
   try {
-    const { soNo, salesItemId } = req.params;
-
     const {
+      so_no,
+      sales_item_id,
       cancelledQtyMeter,
       reasonCode,
       reason,
       remarks,
     } = req.body;
+    console.log("req.body",req.body)
 
     // ----------------------------------------------------
     // BASIC VALIDATION
     // ----------------------------------------------------
 
-    if (!soNo) {
+    if (!so_no) {
       return res.status(400).json({
         success: false,
         message: "Sales Order Number is required.",
       });
     }
 
-    if (!salesItemId || !Number.isInteger(Number(salesItemId))) {
+    if (!sales_item_id || !Number.isInteger(Number(sales_item_id))) {
       return res.status(400).json({
         success: false,
         message: "Valid Sales Item ID is required.",
@@ -82,8 +83,8 @@ export const cancelSalesOrderController = async (req, res) => {
     // ----------------------------------------------------
 
     const result = await cancelSalesOrderService({
-      soNo,
-      salesItemId: Number(salesItemId),
+      so_no,
+      salesItemId: Number(sales_item_id),
       cancelledQtyMeter: Number(cancelledQtyMeter),
       reasonCode,
       reason: reason.trim(),
@@ -99,7 +100,6 @@ export const cancelSalesOrderController = async (req, res) => {
 
   } catch (error) {
     console.error("Cancel Sales Order Controller Error:", error);
-
     return res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Failed to cancel Sales Order item.",
@@ -227,6 +227,27 @@ export const createSalesOrder = async (req, res) => {
       success: false,
       statusCode: 500,
       message: error.message || "Internal Server Error",
+    });
+  }
+};
+
+
+
+
+export const createCancellationRequest = async (req, res) => {
+  try {
+    const result = await createCancellationRequestService({
+      payload: req.body,
+      user: req.user,
+    });
+
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("Direct Sales Order cancellation error:", error);
+
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || "Sales Order cancellation failed.",
     });
   }
 };
