@@ -1,6 +1,6 @@
 
 import { sendResponse } from "../../helpers/sql/global.helper.js";
-import { getAnalysisOverviewService } from "../../services/sql/analysis.service.js";
+import { getAnalysisOverviewService, getCustomerPerformanceService, getSalesTrendsService } from "../../services/sql/analysis.service.js";
 
 export const getAllOverView = async (req, res) => {
   try {
@@ -102,3 +102,62 @@ export const getAllOverView = async (req, res) => {
     });
   }
 };
+
+export const getTopCustomersOverview = async(req,res)=>{
+  try {
+    const {startDate,endDate,division,orderType} = req.query;
+ 
+    if(!startDate || !endDate || !division || !orderType){
+      return sendResponse({
+        res,
+        message:"Provide all filters",
+        statusCode:400
+      })
+    }
+
+    const result = await getCustomerPerformanceService({startDate,endDate,division,orderType});
+
+    return sendResponse({
+      res,
+      message:"Analysis of top 10 customers on the filter basis is successfull",
+      statusCode:200,
+      success:true,
+      data:result
+    });
+
+
+  } catch (error) {
+    console.error("Error during get performance of top 10 customers:",error);
+    return sendResponse({
+      res,
+      success:false,
+      message:error.message,
+      statusCode:500
+    });
+  }
+}
+
+export const getSalesTrends = async(req,res)=>{
+  try{
+const {startDate,endDate,division,period} = req.query;
+
+const result = await getSalesTrendsService({startDate,endDate,period,division});
+
+
+return sendResponse({
+  res,
+  data:result,
+ message:"Successfull",
+ statusCode:200,
+ success:true
+})
+  }catch(error){
+console.error("Error during get sales-trends:",error);
+    return sendResponse({
+      res,
+      success:false,
+      message:error.message,
+      statusCode:500
+    });
+  }
+}
