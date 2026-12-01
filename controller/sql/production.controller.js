@@ -100,7 +100,12 @@ export const getAllProduction = async (req, res) => {
         $1 = 'all'
         OR LOWER(pm.division) = $1
 
-      ORDER BY pm.created_at DESC, pm.id DESC;
+      ORDER BY 
+      CASE 
+      WHEN UPPER(TRIM(pm.status)) = 'IN_PROGRESS' THEN 1
+      ELSE 2
+      END,
+      pm.created_at DESC, pm.id DESC limit 300;
     `;
 
     // Always pass one parameter, including for "all".
