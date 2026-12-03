@@ -13,23 +13,79 @@ import { USERIDS } from "../../constants/userColumns.js";
 import { insertProductionProcess } from "./production.service.js";
 import { reserveFinishedGoodsStock } from "./fg.service.js";
 
-export const getSalesOrdersService = async () => {
+
+export const getSalesOrdersService = async ({
+  startDate = null,
+  endDate = null,
+  division = "ALL",
+  customer = "ALL",
+}) => {
   const query = `
+    WITH filtered_orders AS (
+      SELECT so.*
+      FROM sales_orders so
+      WHERE
+        ($1::date IS NULL OR so.order_date >= $1::date)
+
+        AND so.order_date < (
+          COALESCE($2::date, CURRENT_DATE) + INTERVAL '1 day'
+        )
+
+        AND (
+          COALESCE(NULLIF($4::text, ''), 'ALL') = 'ALL'
+          OR UPPER(TRIM(so.customer)) = UPPER(TRIM($4))
+        )
+
+        AND LOWER(TRIM(COALESCE(so.overall_status, ''))) <> 'cancelled'
+
+        AND (
+          COALESCE(NULLIF($3::text, ''), 'ALL') = 'ALL'
+          OR EXISTS (
+            SELECT 1
+            FROM sales_items si
+            WHERE si.sales_order_id = so.id
+              AND UPPER(TRIM(si.division)) = UPPER(TRIM($3))
+          )
+        )
+    ),
+
+    order_summary AS (
+      SELECT
+        COUNT(*) FILTER (
+          WHERE LOWER(TRIM(COALESCE(overall_status, ''))) = 'completed'
+        ) AS completed_orders,
+
+        COUNT(*) FILTER (
+          WHERE LOWER(TRIM(COALESCE(overall_status, ''))) <> 'completed'
+        ) AS total_pending_orders
+
+      FROM filtered_orders
+    ),
+
+    limited_orders AS (
+      SELECT *
+      FROM filtered_orders
+      ORDER BY order_date DESC, id DESC
+      LIMIT 200
+    )
+
     SELECT
-      so.id,
-      so.so_no,
-      so.order_date,
+      lo.id,
+      lo.so_no,
+      lo.order_date,
+
       si.sku_code AS skucode,
       si.manufactured_qty,
       si.total_wastage_qty,
       si.dispatched_qty,
-      so.customer,
 
+      lo.customer,
       si.item_name AS product_name,
 
-      so.order_type,
-      so.route,
-      so.party_po,
+      lo.order_type,
+      lo.route,
+      lo.party_po,
+
       si.id AS sales_items_id,
       si.division,
 
@@ -47,34 +103,46 @@ export const getSalesOrdersService = async () => {
 
       NULL AS job_work,
 
-      so.order_received_by,
+      lo.order_received_by,
+      lo.overall_status AS status,
 
-      so.overall_status AS status,
+      lo.billing_location,
+      lo.shipping_location,
 
-      so.billing_location,
-      so.shipping_location,
+      lo.order_amount,
+      lo.committed_date,
 
-      so.order_amount,
-      so.committed_date,
+      lo.cancelled_at,
+      lo.cancelled_by,
+      lo.cancellation_reason,
 
-      so.cancelled_at,
-      so.cancelled_by,
-      so.cancellation_reason
+      os.total_pending_orders,
+      os.completed_orders
 
-    FROM sales_orders so
+    FROM limited_orders lo
 
     LEFT JOIN sales_items si
-      ON si.sales_order_id = so.id
+      ON si.sales_order_id = lo.id
+      AND (
+        COALESCE(NULLIF($3::text, ''), 'ALL') = 'ALL'
+        OR UPPER(TRIM(si.division)) = UPPER(TRIM($3))
+      )
 
-    WHERE so.overall_status <> 'Cancelled'
+    CROSS JOIN order_summary os
 
-    ORDER BY so.order_date DESC, so.id DESC
+    ORDER BY lo.order_date DESC, lo.id DESC, si.id;
   `;
 
-  const { rows } = await pool.query(query);
+  const { rows } = await pool.query(query, [
+    startDate || null,
+    endDate || null,
+    division || "ALL",
+    customer || "ALL",
+  ]);
 
   return rows;
 };
+
 
 // update sales order service
 

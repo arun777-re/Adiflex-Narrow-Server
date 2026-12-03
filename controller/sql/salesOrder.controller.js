@@ -9,11 +9,12 @@ import { sendResponse } from "../../helpers/sql/global.helper.js";
 // get all sales orders
 export const getAllSalesOrders = async (req, res) => {
   try {
-    const orders = await getSalesOrdersService();
-console.log("orders sss s s s s s  s",orders);
+    const { startDate=null, endDate=null, division="ALL", customer="ALL" } = req.query;
+    const orders = await getSalesOrdersService({ startDate, endDate, division, customer });
+    console.log("orders sss s s s s s  s", orders);
     return res.status(200).json({
       success: true,
-      messgae: "Sales Orders fetched successfully",
+      message: "Sales Orders fetched successfully",
       data: orders,
     });
   } catch (error) {
