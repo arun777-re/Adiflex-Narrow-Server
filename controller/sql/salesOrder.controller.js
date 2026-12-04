@@ -29,103 +29,22 @@ export const getAllSalesOrders = async (req, res) => {
   }
 };
 
-// Cancel Sales Order
-
-export const cancelSalesOrderController = async (req, res) => {
-  try {
-    const {
-      so_no,
-      sales_item_id,
-      cancelledQtyMeter,
-      reasonCode,
-      reason,
-      remarks,
-    } = req.body;
-    console.log("req.body",req.body)
-
-    // ----------------------------------------------------
-    // BASIC VALIDATION
-    // ----------------------------------------------------
-
-    if (!so_no) {
-      return res.status(400).json({
-        success: false,
-        message: "Sales Order Number is required.",
-      });
-    }
-
-    if (!sales_item_id || !Number.isInteger(Number(sales_item_id))) {
-      return res.status(400).json({
-        success: false,
-        message: "Valid Sales Item ID is required.",
-      });
-    }
-
-    if (
-      cancelledQtyMeter === undefined ||
-      !Number.isFinite(Number(cancelledQtyMeter)) ||
-      Number(cancelledQtyMeter) <= 0
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Valid cancellation quantity is required.",
-      });
-    }
-
-    if (!reasonCode || !reason?.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Cancellation reason is required.",
-      });
-    }
-
-    // ----------------------------------------------------
-    // SERVICE CALL
-    // ----------------------------------------------------
-
-    const result = await cancelSalesOrderService({
-      so_no,
-      salesItemId: Number(sales_item_id),
-      cancelledQtyMeter: Number(cancelledQtyMeter),
-      reasonCode,
-      reason: reason.trim(),
-      remarks: remarks || null,
-      cancelledBy: req.user?.id ?? null,
-    });
-
-    return res.status(200).json({
-      success: true,
-      message: "Sales Order item cancelled successfully.",
-      data: result,
-    });
-
-  } catch (error) {
-    console.error("Cancel Sales Order Controller Error:", error);
-    return res.status(error.statusCode || 500).json({
-      success: false,
-      message: error.message || "Failed to cancel Sales Order item.",
-    });
-  }
-};
-
 
 export const updateSalesOrder = async (req, res) => {
   try {
     const { soNo } = req.params;
+
     if (!soNo) {
-      console.warn(
-        "Sales order number (soNo) is required in the request parameters.",
-      );
       return sendResponse({
         res,
         statusCode: 400,
-        message:
-          "Sales order number (soNo) is required in the request parameters.",
+        message: "Sales order number (soNo) is required.",
         success: false,
       });
     }
 
     const {
+      sales_items_id,
       soQty,
       rate,
       rateadjustment,
@@ -137,6 +56,16 @@ export const updateSalesOrder = async (req, res) => {
       route,
       skucode,
     } = req.body;
+    console.log("Update Sales Order Request:", req.body);
+    // sales_items_id is mandatory to identify the exact item
+    if (!sales_items_id) {
+      return sendResponse({
+        res,
+        statusCode: 400,
+        message: "sales_items_id is required.",
+        success: false,
+      });
+    }
 
     const updateData = {
       soQty,
@@ -166,10 +95,12 @@ export const updateSalesOrder = async (req, res) => {
         success: false,
       });
     }
-    console.log("req.body", req.body);
+
+    console.log("Update Sales Order Request:", req.body,"soNo",soNo,"sales_items_id",sales_items_id);
 
     const result = await updateSalesOrderService({
       soNo,
+      sales_items_id,
       soQty,
       rate,
       rateadjustment,
@@ -182,34 +113,28 @@ export const updateSalesOrder = async (req, res) => {
       skucode,
     });
 
-    if (!result) {
-      console.warn(`Sales order with so_no ${soNo} not found.`);
-      return sendResponse({
-        res,
-        statusCode: 404,
-        message: `Sales order with so_no ${soNo} not found.`,
-        success: false,
-      });
-    }
-
     return sendResponse({
       res,
       statusCode: 200,
       success: true,
-      message: `Sales order with so_no ${soNo} has been updated successfully.`,
+      message: result.message,
       data: result,
     });
+
   } catch (error) {
     console.error("Error updating sales order:", error);
+
+    const statusCode = error.statusCode || 400;
+
     return sendResponse({
       res,
-      statusCode: 500,
-      message:
-        error.message || "An error occurred while updating the sales order.",
+      statusCode,
+      message: error.message || "An error occurred while updating the sales order.",
       success: false,
     });
   }
 };
+
 
 
 export const createSalesOrder = async (req, res) => {
@@ -237,11 +162,11 @@ export const createSalesOrder = async (req, res) => {
 
 export const createCancellationRequest = async (req, res) => {
   try {
+    console.log("Received cancellation request:", req.body);
     const result = await createCancellationRequestService({
       payload: req.body,
       user: req.user,
     });
-
     return res.status(200).json(result);
   } catch (error) {
     console.error("Direct Sales Order cancellation error:", error);

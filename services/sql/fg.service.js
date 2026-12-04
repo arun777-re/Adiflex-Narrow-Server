@@ -558,3 +558,131 @@ export const reserveFinishedGoodsStock = async ({
     waitingQty: requestedQty - allocatedQty,
   };
 };
+
+// services/fgReservationService.js
+
+export const releaseFinishedGoodsReservation = async ({
+  client,
+  salesItemId,
+}) => {
+  if (!salesItemId) {
+    throw new Error("Sales Item ID is required.");
+  }
+
+  // Lock all reservations of this sales item
+  const reservationResult = await client.query(
+    `
+      SELECT
+        id,
+        finished_goods_id,
+        reserved_qty_meter,
+        released_qty_meter,
+        dispatched_qty_meter,
+        remaining_reserved_qty_meter,
+        status
+      FROM fg_stock_reservations
+      WHERE sales_item_id = $1
+        AND status <> 'RELEASED'
+      ORDER BY id
+      FOR UPDATE
+    `,
+    [salesItemId],
+  );
+
+  for (const reservation of reservationResult.rows) {
+    const reservedQty = Number(reservation.reserved_qty_meter || 0);
+    const releasedQty = Number(reservation.released_qty_meter || 0);
+    const dispatchedQty = Number(reservation.dispatched_qty_meter || 0);
+
+    // Prefer maintained remaining quantity.
+    // Fallback to calculated quantity if NULL.
+    const remainingQty =
+      reservation.remaining_reserved_qty_meter !== null &&
+      reservation.remaining_reserved_qty_meter !== undefined
+        ? Math.max(Number(reservation.remaining_reserved_qty_meter), 0)
+        : Math.max(reservedQty - releasedQty - dispatchedQty, 0);
+
+    if (remainingQty <= 0) {
+      await client.query(
+        `
+    UPDATE fg_stock_reservations
+    SET
+      status = 'RELEASED',
+      released_qty_meter = COALESCE(released_qty_meter, 0),
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = $1
+  `,
+        [reservation.id],
+      );
+
+      continue;
+    }
+
+    // SKU change is allowed only when nothing was dispatched
+    if (dispatchedQty > 0) {
+      throw new Error(
+        `Cannot release reservation ${reservation.id}: dispatch already exists.`,
+      );
+    }
+
+    // Lock old FG
+    const fgResult = await client.query(
+      `
+        SELECT id
+        FROM finished_goods
+        WHERE id = $1
+        FOR UPDATE
+      `,
+      [reservation.finished_goods_id],
+    );
+
+    if (fgResult.rowCount !== 1) {
+      throw new Error(
+        `Finished goods not found for reservation ${reservation.id}`,
+      );
+    }
+
+    // Restore old FG stock
+    const updateFgResult = await client.query(
+      `
+        UPDATE finished_goods
+        SET
+          reserved_qty_meter =
+            COALESCE(reserved_qty_meter, 0) - $1,
+          available_qty_meter =
+            COALESCE(available_qty_meter, 0) + $1,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+          AND COALESCE(reserved_qty_meter, 0) >= $1
+        RETURNING id
+      `,
+      [remainingQty, reservation.finished_goods_id],
+    );
+
+    if (updateFgResult.rowCount !== 1) {
+      throw new Error(
+        `FG reserved stock is insufficient for reservation ${reservation.id}`,
+      );
+    }
+
+    // Mark old reservation released
+    await client.query(
+      `
+        UPDATE fg_stock_reservations
+        SET
+          released_qty_meter =
+            COALESCE(released_qty_meter, 0) + $1,
+          remaining_reserved_qty_meter = 0,
+          status = 'RELEASED',
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+      `,
+      [remainingQty, reservation.id],
+    );
+  }
+
+  return {
+    success: true,
+    message: "Old FG reservation released successfully.",
+  };
+};
