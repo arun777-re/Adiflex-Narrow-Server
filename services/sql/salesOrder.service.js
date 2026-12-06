@@ -35,8 +35,6 @@ export const getSalesOrdersService = async ({
           OR UPPER(TRIM(so.customer)) = UPPER(TRIM($4))
         )
 
-        AND LOWER(TRIM(COALESCE(so.overall_status, ''))) <> 'cancelled'
-
         AND (
           COALESCE(NULLIF($3::text, ''), 'ALL') = 'ALL'
           OR EXISTS (
@@ -1362,6 +1360,7 @@ export const createSalesOrderService = async (req) => {
       billinglocation,
       route,
       partyPO,
+      remarks = "",
     } = req.body;
 
     // BASIC VALIDATION
@@ -1630,6 +1629,7 @@ export const createSalesOrderService = async (req) => {
         status,
         cycleId,
         fgStock,
+        remarks,
       });
 
       totalOrderQtyMeter += soMeterQty;
@@ -1714,6 +1714,7 @@ export const createSalesOrderService = async (req) => {
         itemRate,
         rateAdjustment,
         finalRate,
+        remarks,
         itemAmount,
         fgStock,
       } = processed;
@@ -1735,12 +1736,14 @@ export const createSalesOrderService = async (req) => {
             opening_fg_qty,
             production_qty,
             manufactured_qty,
-            dispatched_qty
+            dispatched_qty,
+            remarks
+
           )
           VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9, $10,
-            $11, $12, $13, $14, $15
+            $11, $12, $13, $14, $15,$16
           )
           RETURNING id
         `,
@@ -1760,6 +1763,7 @@ export const createSalesOrderService = async (req) => {
           productionQty,
           0,
           0,
+          remarks
         ],
       );
 
