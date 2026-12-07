@@ -19,7 +19,7 @@ export const getPendingDispatches = async (req, res) => {
         so.route,
         si.final_rate,
         si.item_qty_meter,
-        si.ramarks,
+        si.remarks,
         fg.sku_code,
         fg.product_name,
         fg.division,
