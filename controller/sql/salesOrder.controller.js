@@ -56,6 +56,7 @@ export const updateSalesOrder = async (req, res) => {
       route,
       skucode,
       orderReceivedBy,
+      remarks
     } = req.body;
     console.log("Update Sales Order Request:", req.body);
     // sales_items_id is mandatory to identify the exact item
@@ -79,7 +80,8 @@ export const updateSalesOrder = async (req, res) => {
       billinglocation,
       route,
       skucode,
-      orderReceivedBy
+      orderReceivedBy,
+      remarks
     };
 
     const hasNoValue = Object.values(updateData).every(
@@ -113,7 +115,8 @@ export const updateSalesOrder = async (req, res) => {
       billinglocation,
       route,
       skucode,
-      orderReceivedBy
+      orderReceivedBy,
+      remarks
     });
 
     return sendResponse({

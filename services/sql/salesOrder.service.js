@@ -155,7 +155,8 @@ export const updateSalesOrderService = async ({
   billinglocation,
   route,
   skucode,
-  orderReceivedBy
+  orderReceivedBy,
+  remarks
 }) => {
   const client = await pool.connect();
 
@@ -540,6 +541,7 @@ export const updateSalesOrderService = async ({
           item_amount = $10,
           opening_fg_qty = $11,
           production_qty = $12,
+          remarks = COALESCE($14, remarks),
           updated_at = NOW()
         WHERE id = $13
       `,
@@ -557,6 +559,7 @@ export const updateSalesOrderService = async ({
         availableStock,
         productionQty,
         itemId,
+        remarks ?? null,
       ],
     );
 
@@ -580,7 +583,7 @@ export const updateSalesOrderService = async ({
         billinglocation ?? null,
         route ?? null,
         orderId,
-        orderReceivedBy ?? null
+        orderReceivedBy ?? null,
       ],
     );
 
