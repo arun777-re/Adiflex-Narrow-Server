@@ -1,17 +1,9 @@
 import express from "express";
 
-import {
-  getAllProductionOrders,
-  getProductionProcess,
-  // startProduction,
-  // completeProduction,
-  updateWastage,
-  completeQuality,
-  getAllJobWorkOrders,
-} from "../controller/productionController.js";
+
 import {getAllProduction,startProduction,completeProduction, 
   getAllQualitySupervisorOrders, getAllPackingSupervisorOrders,addCommitedDateToOrder,
-  getAllCyclesCompletedPendingOrders} from '../controller/sql/production.controller.js'
+  getAllCyclesCompletedPendingOrders,updateProductionMachine} from '../controller/sql/production.controller.js'
 import { authMiddleware } from "../middleware/auth.middleware.js";
 
 const router = express.Router();
@@ -32,11 +24,7 @@ router.get(
 );
 
 
-// get production orders by orders 
-router.get(
-  "/process/:process",authMiddleware,
-  getProductionProcess
-);
+
 
 
 // start process
@@ -62,9 +50,10 @@ router.patch(
 //   completeQuality
 // );
 
-router.get('/job-work/:division',authMiddleware,getAllJobWorkOrders);
 
 router.patch('/add-commited-date',authMiddleware,addCommitedDateToOrder);
 router.get('/completed-pending/:division',authMiddleware,getAllCyclesCompletedPendingOrders);
+
+router.patch("/:productionId/machine",authMiddleware,updateProductionMachine)
 
 export default router;

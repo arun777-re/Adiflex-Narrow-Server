@@ -4,6 +4,7 @@ import {
   allcyclesCompletedPendingOrders,
   completeProductionService,
   startProductionService,
+  updateProductionMachineService,
   updateProductionOrderService,
 } from "../../services/sql/production.service.js";
 import { getCompleteProductionValidationError } from "../../validation/production.validation.js";
@@ -33,6 +34,7 @@ export const getAllProduction = async (req, res) => {
         pm.cycle_id,
         pm.sku_code,
         pm.product_name,
+        pm.machine_no,
 
         -- Full sales order target
         pm.production_target_qty,
@@ -568,3 +570,42 @@ export const getAllCyclesCompletedPendingOrders = async (req,res)=>{
     })
   }
 }
+
+export const updateProductionMachine = async (req, res) => {
+  try {
+    const { productionId } = req.params;
+    const { machineNo } = req.body;
+
+    console.log("productionId:",productionId, "machineNo:", machineNo);
+
+    if (!productionId || !machineNo) {
+      return res.status(400).json({
+        success: false,
+        message: "Production ID and machine number are required.",
+      });
+    }
+
+    const result = await updateProductionMachineService({
+      productionId,
+      machineNo,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Machine number updated successfully.",
+      data: result,
+    });
+  } catch (error) {
+    console.error("Update Production Machine Error:", error);
+
+    const statusCode =
+      error.message === "Production record not found." ? 404 :
+      error.message.includes("required") ? 400 :
+      500;
+
+    return res.status(statusCode).json({
+      success: false,
+      message: error.message || "Failed to update machine number.",
+    });
+  }
+};

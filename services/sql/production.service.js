@@ -1206,3 +1206,38 @@ ORDER BY so.created_at DESC;
     );
   }
 };
+
+
+
+export const updateProductionMachineService = async ({
+  productionId,
+  machineNo,
+}) => {
+  if (!productionId) {
+    throw new Error("Production ID is required.");
+  }
+
+  if (!machineNo || !String(machineNo).trim()) {
+    throw new Error("Machine number is required.");
+  }
+
+  const normalizedMachineNo = String(machineNo).trim().toUpperCase();
+
+  const result = await pool.query(
+    `
+      UPDATE production_master
+      SET machine_no = $1
+      WHERE id = $2
+      RETURNING
+        id,
+        machine_no;
+    `,
+    [normalizedMachineNo, productionId],
+  );
+
+  if (result.rowCount === 0) {
+    throw new Error("Production record not found.");
+  }
+
+  return result.rows[0];
+};
