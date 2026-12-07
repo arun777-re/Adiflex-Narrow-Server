@@ -97,6 +97,7 @@ export const getSalesOrdersService = async ({
       si.opening_fg_qty,
       si.production_qty,
       si.cancelled_qty,
+      si.remarks,
 
       NULL AS job_work,
 
