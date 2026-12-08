@@ -11,7 +11,10 @@ import { getCurrentDateTime } from "../../config/db.js";
 import { generateNextSoNo } from "../../helpers/sql/salesOrder.helper.js";
 import { USERIDS } from "../../constants/userColumns.js";
 import { insertProductionProcess } from "./production.service.js";
-import { reserveFinishedGoodsStock,releaseFinishedGoodsReservation } from "./fg.service.js";
+import {
+  reserveFinishedGoodsStock,
+  releaseFinishedGoodsReservation,
+} from "./fg.service.js";
 
 export const getSalesOrdersService = async ({
   startDate = null,
@@ -157,7 +160,8 @@ export const updateSalesOrderService = async ({
   route,
   skucode,
   orderReceivedBy,
-  remarks
+  remarks,
+  customer
 }) => {
   const client = await pool.connect();
 
@@ -208,8 +212,14 @@ export const updateSalesOrderService = async ({
     const item = itemResult.rows[0];
     const itemId = item.id;
 
-    const oldSku = String(item.sku_code || "").trim().toUpperCase();
-    const newSku = String(skucode || oldSku).trim().toUpperCase();
+
+
+    const oldSku = String(item.sku_code || "")
+      .trim()
+      .toUpperCase();
+    const newSku = String(skucode || oldSku)
+      .trim()
+      .toUpperCase();
 
     if (!newSku) {
       throw new Error("New SKU is required.");
@@ -218,9 +228,9 @@ export const updateSalesOrderService = async ({
     const isSkuChanged = oldSku !== newSku;
 
     // 3. Calculate quantity and rate
-    const selectedUnit = String(
-      unit ?? item.item_unit,
-    ).trim().toUpperCase();
+    const selectedUnit = String(unit ?? item.item_unit)
+      .trim()
+      .toUpperCase();
 
     const quantity = Number(soQty ?? item.item_qty);
 
@@ -233,10 +243,7 @@ export const updateSalesOrderService = async ({
       rateadjustment ?? item.rate_adjustment ?? 0,
     );
 
-    if (
-      !Number.isFinite(currentRate) ||
-      !Number.isFinite(currentAdjustment)
-    ) {
+    if (!Number.isFinite(currentRate) || !Number.isFinite(currentAdjustment)) {
       throw new Error("Invalid rate or rate adjustment.");
     }
 
@@ -274,7 +281,9 @@ export const updateSalesOrderService = async ({
 
     if (
       !["ACTIVE", "ENABLED"].includes(
-        String(product.status || "").trim().toUpperCase(),
+        String(product.status || "")
+          .trim()
+          .toUpperCase(),
       )
     ) {
       throw new Error(`Product SKU ${newSku} is not active.`);
@@ -283,12 +292,14 @@ export const updateSalesOrderService = async ({
     // 5. Validate division on SKU change
     if (
       isSkuChanged &&
-      String(item.division || "").trim().toUpperCase() !==
-        String(product.division || "").trim().toUpperCase()
+      String(item.division || "")
+        .trim()
+        .toUpperCase() !==
+        String(product.division || "")
+          .trim()
+          .toUpperCase()
     ) {
-      throw new Error(
-        "SKU change is not allowed across different divisions.",
-      );
+      throw new Error("SKU change is not allowed across different divisions.");
     }
 
     // 6. Convert quantity into meter
@@ -311,8 +322,7 @@ export const updateSalesOrderService = async ({
       throw new Error(`Invalid unit: ${selectedUnit}`);
     }
 
-    const calculatedAmount =
-      quantityInMeter * calculatedFinalRate;
+    const calculatedAmount = quantityInMeter * calculatedFinalRate;
 
     let availableStock = Number(item.opening_fg_qty || 0);
     let productionQty = Number(item.production_qty || 0);
@@ -364,9 +374,7 @@ export const updateSalesOrderService = async ({
         [orderId, oldSku],
       );
 
-      const productionIds = productionResult.rows.map(
-        (row) => row.id,
-      );
+      const productionIds = productionResult.rows.map((row) => row.id);
 
       if (productionIds.length > 0) {
         // Check whether any production has actually started
@@ -395,7 +403,9 @@ export const updateSalesOrderService = async ({
             Number(cycle.actual_cycle_production_qty || 0) > 0 ||
             Number(cycle.total_production_qty || 0) > 0 ||
             ["IN_PROGRESS", "COMPLETED"].includes(
-              String(cycle.status || "").trim().toUpperCase(),
+              String(cycle.status || "")
+                .trim()
+                .toUpperCase(),
             ),
         );
 
@@ -424,11 +434,7 @@ export const updateSalesOrderService = async ({
         [itemId],
       );
 
-      if (
-        Number(
-          reservationDispatchResult.rows[0]?.dispatched_qty || 0,
-        ) > 0
-      ) {
+      if (Number(reservationDispatchResult.rows[0]?.dispatched_qty || 0) > 0) {
         throw new Error(
           "SKU change is not allowed because reservation dispatch has already happened.",
         );
@@ -470,10 +476,7 @@ export const updateSalesOrderService = async ({
 
         const fgStock = fgResult.rows[0];
 
-        availableStock = Math.max(
-          Number(fgStock.available_qty_meter || 0),
-          0,
-        );
+        availableStock = Math.max(Number(fgStock.available_qty_meter || 0), 0);
 
         // Existing helper allocates available stock and creates
         // WAITING_FOR_STOCK for the remaining requested quantity.
@@ -485,10 +488,7 @@ export const updateSalesOrderService = async ({
           skuCode: newSku,
         });
 
-        productionQty = Math.max(
-          quantityInMeter - availableStock,
-          0,
-        );
+        productionQty = Math.max(quantityInMeter - availableStock, 0);
       } else {
         // INTERNAL order: no FG reservation
         availableStock = 0;
@@ -525,9 +525,11 @@ export const updateSalesOrderService = async ({
     // =====================================================
     // 8. UPDATE SALES ITEM
     // =====================================================
-
-    await client.query(
-      `
+       const isRateAdjusted =
+      Number(currentRate) !== Number(item.item_rate) ||
+      Number(currentAdjustment) !== Number(item.rate_adjustment);
+      await client.query(
+        `
         UPDATE sales_items
         SET
           sku_code = $1,
@@ -543,26 +545,32 @@ export const updateSalesOrderService = async ({
           opening_fg_qty = $11,
           production_qty = $12,
           remarks = COALESCE($14, remarks),
+          is_rate_adjusted = CASE
+          WHEN $15 = TRUE THEN TRUE
+          WHEN $15 = FALSE THEN FALSE
+          ELSE is_rate_adjusted
+        END,
           updated_at = NOW()
         WHERE id = $13
       `,
-      [
-        newSku,
-        product.product_name,
-        product.division,
-        quantity,
-        quantityInMeter,
-        selectedUnit,
-        currentRate,
-        currentAdjustment,
-        calculatedFinalRate,
-        calculatedAmount,
-        availableStock,
-        productionQty,
-        itemId,
-        remarks ?? null,
-      ],
-    );
+        [
+          newSku,
+          product.product_name,
+          product.division,
+          quantity,
+          quantityInMeter,
+          selectedUnit,
+          currentRate,
+          currentAdjustment,
+          calculatedFinalRate,
+          calculatedAmount,
+          availableStock,
+          productionQty,
+          itemId,
+          remarks ?? null,
+          isRateAdjusted,
+        ],
+      );
 
     // =====================================================
     // 9. UPDATE SALES ORDER HEADER
@@ -576,6 +584,7 @@ export const updateSalesOrderService = async ({
           billing_location = COALESCE($2, billing_location),
           route = COALESCE($3, route),
           order_received_by = $5,
+          customer = COALESCE($6, customer),
           updated_at = NOW()
         WHERE id = $4
       `,
@@ -585,6 +594,7 @@ export const updateSalesOrderService = async ({
         route ?? null,
         orderId,
         orderReceivedBy ?? null,
+        customer
       ],
     );
 
@@ -665,9 +675,6 @@ export const updateSalesOrderService = async ({
  * IMPORTANT:
  * Notifications are intentionally outside the transaction.
  */
-
-
-
 
 export const createSalesOrderService = async (req) => {
   console.log("🔥 createSalesOrderService started");
@@ -1092,7 +1099,7 @@ export const createSalesOrderService = async (req) => {
           productionQty,
           0,
           0,
-          remarks
+          remarks,
         ],
       );
 
@@ -1528,32 +1535,32 @@ export const createCancellationRequestService = async ({ payload, user }) => {
     // Their existing WIP must remain untouched.
     // It will be completed as internal production and added to FG.
 
-for (const cycle of cycles.filter((item) => item.isStarted)) {
-  await client.query(
-    `
+    for (const cycle of cycles.filter((item) => item.isStarted)) {
+      await client.query(
+        `
       UPDATE production_master
       SET
         order_type = 'INTERNAL',
         updated_at = NOW()
       WHERE id = $1
     `,
-    [cycle.id],
-  );
+        [cycle.id],
+      );
 
-  adjustedCycles.push({
-    cycleId: cycle.cycle_id,
-    convertedToInternal: true,
-    internalizedQty: cycle.allocatedQty,
-    existingWipQty: cycle.wipQty,
-  });
+      adjustedCycles.push({
+        cycleId: cycle.cycle_id,
+        convertedToInternal: true,
+        internalizedQty: cycle.allocatedQty,
+        existingWipQty: cycle.wipQty,
+      });
 
-  await client.query(
-    `UPDATE sales_orders 
+      await client.query(
+        `UPDATE sales_orders 
     SET order_type = 'INTERNAL', updated_at = NOW()
     WHERE id = $1`,
-    [salesOrderId],
-  )
-}
+        [salesOrderId],
+      );
+    }
 
     // 5. Cancel unstarted production cycles with whatever quantity
     // remains after started-cycle WIP has been reduced.

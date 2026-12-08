@@ -14,7 +14,7 @@ export const PRODUCTION_STAGES = [
  // These stages support partial releases.
   export const PARTIAL_RELEASE_STAGES = [
     "MACHINE",
-    
+     ""
   ];
 
   export const ASSIGNED_STAGES_TO_ROLE = {
@@ -25,13 +25,14 @@ export const PRODUCTION_STAGES = [
       "MACHINE"
     ],
     qualitysupervisor:[
-      "FINISHING",
-      "QUALITY",
+      
 
     ],
     packingsupervisor:[
       "ROLLING",
-      "PACKING"
+      "PACKING",
+      "FINISHING",
+      "QUALITY",
     ]
 
     }

@@ -295,6 +295,7 @@ export const getAllQualitySupervisorOrders = async (req, res) => {
 };
 
 // Packing Supervisor
+
 export const getAllPackingSupervisorOrders = async (req, res) => {
   try {
     const { division = "all" } = req.params;
@@ -310,78 +311,87 @@ export const getAllPackingSupervisorOrders = async (req, res) => {
     }
 
     const query = `
-    
-SELECT
-  pm.*,
-  COALESCE(stage_data.stages, '[]'::jsonb) AS stages
-FROM production_master pm
+      SELECT
+        pm.*,
+        COALESCE(stage_data.stages, '[]'::jsonb) AS stages,
+        COALESCE(packing_data.available_for_packing, 0)
+          AS available_for_packing,
+        COALESCE(packing_data.packed_qty, 0)
+          AS packed_qty,
+        COALESCE(packing_data.packing_wastage, 0)
+          AS packing_wastage
 
-LEFT JOIN LATERAL (
-  SELECT jsonb_agg(
-    to_jsonb(psr)
-    ORDER BY CASE psr.stage_code
-      WHEN 'JOB_WORK' THEN 1
-      WHEN 'WARPING' THEN 2
-      WHEN 'FILLING' THEN 3
-      WHEN 'MACHINE' THEN 4
-      WHEN 'FINISHING' THEN 5
-      WHEN 'QUALITY' THEN 6
-      WHEN 'ROLLING' THEN 7
-      WHEN 'PACKING' THEN 8
-      ELSE 9
-    END
-  ) AS stages
-  FROM production_stage_runs psr
-  WHERE psr.production_process_id = pm.id
-) stage_data ON TRUE
+      FROM production_master pm
 
-WHERE
-  ($1 = 'all' OR LOWER(pm.division) = $1)
-  AND (
-    EXISTS (
-      SELECT 1
-      FROM production_stage_runs rolling
-      JOIN production_stage_runs quality
-        ON quality.production_process_id = rolling.production_process_id
-      WHERE rolling.production_process_id = pm.id
-        AND rolling.stage_code = 'ROLLING'
-        AND rolling.status IN (
-          'PENDING',
-          'IN_PROGRESS',
-          'PARTIALLY_RELEASED'
+      LEFT JOIN LATERAL (
+        SELECT jsonb_agg(
+          to_jsonb(psr)
+          ORDER BY CASE psr.stage_code
+            WHEN 'JOB_WORK' THEN 1
+            WHEN 'WARPING' THEN 2
+            WHEN 'FILLING' THEN 3
+            WHEN 'MACHINE' THEN 4
+            WHEN 'FINISHING' THEN 5
+            WHEN 'QUALITY' THEN 6
+            WHEN 'ROLLING' THEN 7
+            WHEN 'PACKING' THEN 8
+            ELSE 9
+          END
+        ) AS stages
+        FROM production_stage_runs psr
+        WHERE psr.production_process_id = pm.id
+      ) stage_data ON TRUE
+
+      LEFT JOIN LATERAL (
+        SELECT
+          GREATEST(
+            0,
+            COALESCE(packing.accepted_qty, 0)
+            - COALESCE(packing.released_qty, 0)
+          ) AS available_for_packing,
+
+          COALESCE(packing.actual_qty_at_packing, 0)
+            AS packed_qty,
+
+          COALESCE(packing.wastage_qty, 0)
+            AS packing_wastage
+
+        FROM production_stage_runs packing
+        WHERE packing.production_process_id = pm.id
+          AND packing.stage_code = 'PACKING'
+        LIMIT 1
+      ) packing_data ON TRUE
+
+      WHERE
+        ($1 = 'all' OR LOWER(pm.division) = $1)
+
+        AND EXISTS (
+          SELECT 1
+          FROM production_stage_runs packing
+          WHERE packing.production_process_id = pm.id
+            AND packing.stage_code = 'PACKING'
+            AND packing.status NOT IN ('COMPLETED', 'CANCELLED')
+            AND COALESCE(packing.accepted_qty, 0)
+                > COALESCE(packing.released_qty, 0)
         )
-        AND quality.stage_code = 'QUALITY'
-        AND quality.status IN ('COMPLETED', 'PARTIALLY_RELEASED')
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM production_stage_runs packing
-      JOIN production_stage_runs rolling
-        ON rolling.production_process_id = packing.production_process_id
-      WHERE packing.production_process_id = pm.id
-        AND packing.stage_code = 'PACKING'
-        AND packing.status IN (
-          'PENDING',
-          'IN_PROGRESS',
-          'PARTIALLY_RELEASED'
-        )
-        AND rolling.stage_code = 'ROLLING'
-        AND rolling.released_qty > 0
-    )
-  )
 
-ORDER BY pm.created_at DESC;
-
+      ORDER BY
+        CASE
+          WHEN pm.status = 'IN_PROGRESS' THEN 1
+          ELSE 2
+        END,
+        pm.created_at DESC;
     `;
 
     const result = await pool.query(query, [normalizedDivision]);
-    console.log("QUALITY RESULT:", JSON.stringify(result.rows, null, 2));
+
     return sendResponse({
       res,
       message: "Packing supervisor orders fetched successfully",
       statusCode: 200,
       data: result.rows,
     });
+
   } catch (error) {
     console.error(
       "Error during get production orders for packing supervisor:",
@@ -395,6 +405,7 @@ ORDER BY pm.created_at DESC;
     });
   }
 };
+
 
 export const startProduction = async (req, res) => {
   try {
