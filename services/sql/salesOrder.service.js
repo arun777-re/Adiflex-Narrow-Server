@@ -161,7 +161,8 @@ export const updateSalesOrderService = async ({
   skucode,
   orderReceivedBy,
   remarks,
-  customer
+  customer,
+  party_po
 }) => {
   const client = await pool.connect();
 
@@ -507,6 +508,7 @@ export const updateSalesOrderService = async ({
               cycle_remaining_production_qty = $3,
               so_qty = $4,
               available_in_stock = $5,
+              customer = $6,
               updated_at = NOW()
             WHERE id = $6
           `,
@@ -517,6 +519,7 @@ export const updateSalesOrderService = async ({
             quantityInMeter,
             availableStock,
             productionResult.rows[0].id,
+            customer || null,
           ],
         );
       }
@@ -585,6 +588,7 @@ export const updateSalesOrderService = async ({
           route = COALESCE($3, route),
           order_received_by = $5,
           customer = COALESCE($6, customer),
+          party_po = COALESCE($7, party_po),
           updated_at = NOW()
         WHERE id = $4
       `,
@@ -594,7 +598,8 @@ export const updateSalesOrderService = async ({
         route ?? null,
         orderId,
         orderReceivedBy ?? null,
-        customer
+        customer,
+        party_po
       ],
     );
 
@@ -1509,12 +1514,13 @@ export const createCancellationRequestService = async ({ payload, user }) => {
     // Packed production cannot be cancelled.
     // Dispatched quantity may already be included in packed quantity,
     // so use the greater value instead of adding both.
-    const protectedQty = Math.max(packedQty, dispatchedQty);
+   // Only dispatched quantity is protected from cancellation.
+const protectedQty = dispatchedQty;
 
-    const cancellableQty = Math.max(
-      orderedQty - alreadyCancelledQty - protectedQty,
-      0,
-    );
+const cancellableQty = Math.max(
+  orderedQty - alreadyCancelledQty - protectedQty,
+  0
+);
 
     if (requestedQty > cancellableQty + 0.001) {
       throw createCancellationError(
@@ -1662,24 +1668,27 @@ export const createCancellationRequestService = async ({ payload, user }) => {
 
       if (releaseQty <= 0.001) continue;
 
-      await client.query(
-        `
-          UPDATE fg_stock_reservations
-          SET
-            released_qty_meter =
-              COALESCE(released_qty_meter, 0) + $2,
-            remaining_reserved_qty_meter =
-              GREATEST(COALESCE(remaining_reserved_qty_meter, 0) - $2, 0),
-            status = CASE
-              WHEN COALESCE(remaining_reserved_qty_meter, 0) - $2 <= 0.001
-                THEN 'RELEASED'
-              ELSE status
-            END,
-            updated_at = NOW()
-          WHERE id = $1
-        `,
-        [reservation.id, releaseQty],
-      );
+    await client.query(
+  `
+    UPDATE fg_stock_reservations
+    SET
+      released_qty_meter =
+        COALESCE(released_qty_meter, 0) + $2,
+
+      status = CASE
+        WHEN GREATEST(
+          COALESCE(remaining_reserved_qty_meter, 0) - $2,
+          0
+        ) <= 0.001
+          THEN 'RELEASED'
+        ELSE status
+      END,
+
+      updated_at = NOW()
+    WHERE id = $1
+  `,
+  [reservation.id, releaseQty],
+);
 
       await client.query(
         `
