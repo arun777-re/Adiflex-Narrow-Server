@@ -501,33 +501,34 @@ export const completeProductionService = async ({ client, payload, user }) => {
 
       // Increment accepted and released quantities.
       // Do not overwrite previous machine release quantities.
-      await client.query(
-        `
-          UPDATE production_stage_runs
-          SET
-            accepted_qty = $1,
-            released_qty = $2,
-            remaining_qty = $3,
-            pending_input_qty = $4,
-            status = $5,
-            updated_by = $6,
-            completed_at = CASE
-              WHEN $5 = 'COMPLETED' THEN CURRENT_TIMESTAMP
-              ELSE completed_at
-            END,
-            updated_at = CURRENT_TIMESTAMP
-          WHERE id = $7
-        `,
-        [
-          updatedAcceptedQty,
-          updatedReleasedQty,
-          remainingQty,
-          pendingInputQty,
-          automaticStatus,
-          actorId,
-          automaticStage.id,
-        ],
-      );
+    await client.query(
+  `
+    UPDATE production_stage_runs
+    SET
+      accepted_qty = $1,
+      released_qty = $2,
+      remaining_qty = $3,
+      pending_input_qty = $4,
+      status = $5::VARCHAR,
+      updated_by = $6,
+      completed_at = CASE
+        WHEN $5::VARCHAR = 'COMPLETED'
+          THEN CURRENT_TIMESTAMP
+        ELSE completed_at
+      END,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = $7
+  `,
+  [
+    updatedAcceptedQty,
+    updatedReleasedQty,
+    remainingQty,
+    pendingInputQty,
+    automaticStatus,
+    actorId,
+    automaticStage.id,
+  ],
+);
     }
 
     // ---------------------------------------------
