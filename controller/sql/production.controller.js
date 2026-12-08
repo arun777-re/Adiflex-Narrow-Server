@@ -295,11 +295,9 @@ export const getAllQualitySupervisorOrders = async (req, res) => {
 };
 
 // Packing Supervisor
-
 export const getAllPackingSupervisorOrders = async (req, res) => {
   try {
     const { division = "all" } = req.params;
-
     const normalizedDivision = division.toLowerCase();
 
     if (!["all", "woven", "crochet"].includes(normalizedDivision)) {
@@ -313,11 +311,15 @@ export const getAllPackingSupervisorOrders = async (req, res) => {
     const query = `
       SELECT
         pm.*,
+
         COALESCE(stage_data.stages, '[]'::jsonb) AS stages,
+
         COALESCE(packing_data.available_for_packing, 0)
           AS available_for_packing,
+
         COALESCE(packing_data.packed_qty, 0)
           AS packed_qty,
+
         COALESCE(packing_data.packing_wastage, 0)
           AS packing_wastage
 
@@ -344,22 +346,23 @@ export const getAllPackingSupervisorOrders = async (req, res) => {
 
       LEFT JOIN LATERAL (
         SELECT
-          GREATEST(
-            0,
-            COALESCE(packing.accepted_qty, 0)
-            - COALESCE(packing.released_qty, 0)
+          SUM(
+            GREATEST(
+              0,
+              COALESCE(packing.accepted_qty, 0)
+              - COALESCE(packing.released_qty, 0)
+            )
           ) AS available_for_packing,
 
-          COALESCE(packing.actual_qty_at_packing, 0)
+          SUM(COALESCE(packing.actual_qty_at_packing, 0))
             AS packed_qty,
 
-          COALESCE(packing.wastage_qty, 0)
+          SUM(COALESCE(packing.wastage_qty, 0))
             AS packing_wastage
 
         FROM production_stage_runs packing
         WHERE packing.production_process_id = pm.id
           AND packing.stage_code = 'PACKING'
-        LIMIT 1
       ) packing_data ON TRUE
 
       WHERE
@@ -370,7 +373,6 @@ export const getAllPackingSupervisorOrders = async (req, res) => {
           FROM production_stage_runs packing
           WHERE packing.production_process_id = pm.id
             AND packing.stage_code = 'PACKING'
-            AND packing.status NOT IN ('COMPLETED', 'CANCELLED')
             AND COALESCE(packing.accepted_qty, 0)
                 > COALESCE(packing.released_qty, 0)
         )
@@ -405,6 +407,7 @@ export const getAllPackingSupervisorOrders = async (req, res) => {
     });
   }
 };
+
 
 
 export const startProduction = async (req, res) => {
