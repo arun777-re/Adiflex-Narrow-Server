@@ -10,8 +10,8 @@ import { sendResponse } from "../../helpers/sql/global.helper.js";
 export const getAllSalesOrders = async (req, res) => {
   try {
     const { startDate=null, endDate=null, division="ALL", customer="ALL" } = req.query;
+ 
     const orders = await getSalesOrdersService({ startDate, endDate, division, customer });
-    console.log("orders sss s s s s s  s", orders);
     return res.status(200).json({
       success: true,
       message: "Sales Orders fetched successfully",
@@ -33,6 +33,7 @@ export const getAllSalesOrders = async (req, res) => {
 export const updateSalesOrder = async (req, res) => {
   try {
     const { soNo } = req.params;
+       const {userID} = req.user;
 
     if (!soNo) {
       return sendResponse({
@@ -42,6 +43,7 @@ export const updateSalesOrder = async (req, res) => {
         success: false,
       });
     }
+  
 
     const {
       sales_items_id,
@@ -58,7 +60,7 @@ export const updateSalesOrder = async (req, res) => {
       orderReceivedBy,
       remarks,
       customer,
-      party_po
+      party_po,
     } = req.body;
     console.log("Update Sales Order Request:", req.body);
     // sales_items_id is mandatory to identify the exact item
@@ -85,7 +87,8 @@ export const updateSalesOrder = async (req, res) => {
       orderReceivedBy,
       remarks,
       customer,
-      party_po
+      party_po,
+      rateAdjustedBy:userID
     };
 
     const hasNoValue = Object.values(updateData).every(
@@ -122,7 +125,8 @@ export const updateSalesOrder = async (req, res) => {
       orderReceivedBy,
       remarks,
       customer,
-      party_po
+      party_po,
+      rateAdjustedBy: userID
     });
 
     return sendResponse({

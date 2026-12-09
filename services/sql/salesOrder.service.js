@@ -101,7 +101,8 @@ export const getSalesOrdersService = async ({
       si.production_qty,
       si.cancelled_qty,
       si.remarks,
-
+      si.is_rate_adjusted,
+      si.rate_adjusted_by,
       NULL AS job_work,
 
       lo.order_received_by,
@@ -162,10 +163,10 @@ export const updateSalesOrderService = async ({
   orderReceivedBy,
   remarks,
   customer,
-  party_po
+  party_po,
+  rateAdjustedBy
 }) => {
   const client = await pool.connect();
-
   try {
     await client.query("BEGIN");
 
@@ -553,7 +554,11 @@ export const updateSalesOrderService = async ({
           WHEN $15 = FALSE THEN FALSE
           ELSE is_rate_adjusted
         END,
-          updated_at = NOW()
+        rate_adjusted_by = CASE
+          WHEN $15 = TRUE THEN $16
+          ELSE rate_adjusted_by
+        END,
+        updated_at = NOW()
         WHERE id = $13
       `,
         [
@@ -572,6 +577,7 @@ export const updateSalesOrderService = async ({
           itemId,
           remarks ?? null,
           isRateAdjusted,
+          rateAdjustedBy
         ],
       );
 
