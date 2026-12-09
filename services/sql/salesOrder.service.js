@@ -103,6 +103,7 @@ export const getSalesOrdersService = async ({
       si.remarks,
       si.is_rate_adjusted,
       si.rate_adjusted_by,
+      si.item_amount AS amount,
       NULL AS job_work,
 
       lo.order_received_by,
@@ -111,7 +112,6 @@ export const getSalesOrdersService = async ({
       lo.billing_location,
       lo.shipping_location,
 
-      lo.order_amount,
       lo.committed_date,
 
       lo.cancelled_at,
