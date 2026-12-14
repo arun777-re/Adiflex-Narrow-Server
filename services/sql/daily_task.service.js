@@ -88,6 +88,7 @@ export const createTaskService = async ({
   }
 };
 
+
 export const getAllEmployeesPerformanceService = async ({
   startDate,
   endDate,
@@ -118,11 +119,17 @@ export const getAllEmployeesPerformanceService = async ({
         t.department,
         dr.task_date,
         'daily_task'::varchar AS task_type
+
       FROM daily_tasks t
       CROSS JOIN date_range dr
+
       WHERE
         t.task_type = 'daily_task'
+
+        -- Task must have started
         AND t.start_date::date <= dr.task_date
+
+        -- Active tasks or historically completed occurrences
         AND (
           t.is_active = TRUE
           OR EXISTS (
@@ -134,11 +141,61 @@ export const getAllEmployeesPerformanceService = async ({
               AND l.task_date = dr.task_date
           )
         )
-        AND EXTRACT(DOW FROM dr.task_date) <> 0
+
+        -- Exclude Sundays
+        AND EXTRACT(ISODOW FROM dr.task_date)::integer <> 7
+
+        -- Exclude company holidays
         AND NOT EXISTS (
           SELECT 1
           FROM company_holidays h
           WHERE h.holiday_date = dr.task_date
+        )
+
+        -- Schedule-wise occurrence filtering
+        AND (
+          -- DAILY schedule
+          COALESCE(t.schedule_type, 'DAILY') = 'DAILY'
+
+          OR
+
+          -- WEEKLY schedule
+          (
+            t.schedule_type = 'WEEKLY'
+            AND EXTRACT(ISODOW FROM dr.task_date)::integer
+                = ANY(
+                  COALESCE(
+                    t.schedule_days,
+                    ARRAY[]::integer[]
+                  )
+                )
+          )
+
+          OR
+
+          -- MONTHLY schedule
+          (
+            t.schedule_type = 'MONTHLY'
+            AND EXISTS (
+              SELECT 1
+              FROM unnest(
+                COALESCE(
+                  t.schedule_dates,
+                  ARRAY[]::integer[]
+                )
+              ) AS selected_dates(day_number)
+
+              WHERE LEAST(
+                selected_dates.day_number,
+                EXTRACT(
+                  DAY FROM (
+                    date_trunc('month', dr.task_date)
+                    + INTERVAL '1 month - 1 day'
+                  )
+                )::integer
+              ) = EXTRACT(DAY FROM dr.task_date)::integer
+            )
+          )
         )
     ),
 
@@ -149,7 +206,9 @@ export const getAllEmployeesPerformanceService = async ({
         t.department,
         COALESCE(t.effective_due_date, t.due_date) AS task_date,
         'delegation_task'::varchar AS task_type
+
       FROM daily_tasks t
+
       WHERE
         t.task_type = 'delegation_task'
         AND t.start_date::date <= $2::date
@@ -169,6 +228,7 @@ export const getAllEmployeesPerformanceService = async ({
         o.user_id,
         o.task_id,
         o.task_type,
+
         CASE
           WHEN EXISTS (
             SELECT 1
@@ -184,19 +244,24 @@ export const getAllEmployeesPerformanceService = async ({
           THEN 'COMPLETED'
           ELSE 'NOT_COMPLETED'
         END AS status
+
       FROM all_occurrences o
     ),
 
     employee_totals AS (
       SELECT
         user_id,
+
         COUNT(*)::integer AS assigned,
+
         COUNT(*) FILTER (
           WHERE status = 'COMPLETED'
         )::integer AS completed,
+
         COUNT(*) FILTER (
           WHERE status = 'NOT_COMPLETED'
         )::integer AS not_done
+
       FROM performance_status
       GROUP BY user_id
     )
@@ -205,17 +270,22 @@ export const getAllEmployeesPerformanceService = async ({
       e.user_id,
       e.name AS employee_name,
       e.department,
+
       COALESCE(et.assigned, 0)::integer AS assigned,
       COALESCE(et.completed, 0)::integer AS completed,
       COALESCE(et.not_done, 0)::integer AS not_done
+
     FROM employee_list e
+
     LEFT JOIN employee_totals et
       ON et.user_id = e.user_id
+
     ORDER BY e.name ASC;
   `;
 
   const result = await pool.query(query, [startDate, endDate]);
 
+  // FORMAT EMPLOYEE PERFORMANCE
   const employees = result.rows.map((row) => {
     const assigned = Number(row.assigned);
     const completed = Number(row.completed);
@@ -243,6 +313,7 @@ export const getAllEmployeesPerformanceService = async ({
     };
   });
 
+  // OVERALL SUMMARY
   const totalAssigned = employees.reduce(
     (sum, employee) => sum + employee.assigned,
     0

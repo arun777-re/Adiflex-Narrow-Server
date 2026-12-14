@@ -1,14 +1,33 @@
 import { sendResponse } from "../../helpers/sql/global.helper.js";
 import pool from "../../config/postgresDB.js";
 import { DAILY_TASKS_TYPES } from "../../constants/dailyTask.constant.js";
-import { createTaskService, getAllEmployeesPerformanceService } from "../../services/sql/daily_task.service.js";
+import {
+  createTaskService,
+  getAllEmployeesPerformanceService,
+} from "../../services/sql/daily_task.service.js";
 
 export const createTask = async (req, res) => {
   try {
-    const { description, department, task_type, due_date, user_id } = req.body;
-console.log("Received request body:", req.body); // Debugging line
+    const {
+      description,
+      department,
+      task_type,
+      due_date,
+      user_id,
+      schedule_type = "DAILY",
+      schedule_days = [],
+      schedule_dates = [],
+    } = req.body;
+    console.log("Received request body:", req.body); // Debugging line
+    const normalizedTaskType = String(task_type || "")
+      .trim()
+      .toLowerCase();
+    const normalizedScheduleType = String(schedule_type || "")
+      .trim()
+      .toUpperCase();
+
     //  required field validation
-    if (!description || !department || !task_type || !user_id) {
+    if (!description || !department || !normalizedTaskType || !user_id) {
       return sendResponse({
         res,
         statusCode: 400,
@@ -17,7 +36,7 @@ console.log("Received request body:", req.body); // Debugging line
       });
     }
 
-    if (!DAILY_TASKS_TYPES.includes(String(task_type).trim().toLowerCase())) {
+    if (!DAILY_TASKS_TYPES.includes(normalizedTaskType)) {
       return sendResponse({
         res,
         statusCode: 400,
@@ -33,12 +52,53 @@ console.log("Received request body:", req.body); // Debugging line
       });
     }
 
+    const days = [...new Set((schedule_days || []).map(Number))];
+    const dates = [...new Set((schedule_dates || []).map(Number))];
+
+    if (normalizedTaskType === "daily_task") {
+      if (!["DAILY", "WEEKLY", "MONTHLY"].includes(normalizedScheduleType)) {
+        return sendResponse({
+          res,
+          statusCode: 400,
+          message: "Invalid schedule type for daily tasks",
+        });
+      }
+      if (
+        normalizedScheduleType === "WEEKLY" &&
+        (!days.length ||
+          days.some((day) => !Number.isInteger(day) || day < 1 || day > 7))
+      ) {
+        return sendResponse({
+          res,
+          statusCode: 400,
+          message: "Select valid weekdays from 1 to 7",
+        });
+      }
+      if (
+        normalizedScheduleType === "MONTHLY" &&
+        (!dates.length ||
+          dates.some(
+            (date) => !Number.isInteger(date) || date < 1 || date > 31,
+          ))
+      ) {
+        return sendResponse({
+          res,
+          statusCode: 400,
+          message: "Select valid monthly dates from 1 to 31",
+        });
+      }
+    }
+
     const result = await createTaskService({
       description,
       department,
-      task_type,
+      task_type: normalizedTaskType,
       due_date,
       user_id,
+      schedule_type:
+        normalizedTaskType === "daily_task" ? normalizedScheduleType : "DAILY",
+      schedule_days: normalizedTaskType === "daily_task" ? days : [],
+      schedule_dates: normalizedTaskType === "daily_task" ? dates : [],
     });
 
     return sendResponse({
@@ -122,7 +182,7 @@ export const deleteTask = async (req, res) => {
 export const updateTask = async (req, res) => {
   try {
     const { taskId } = req.params;
-    console.log("task id",req.body,"query............",req.query)
+
     if (!taskId) {
       return sendResponse({
         res,
@@ -130,38 +190,140 @@ export const updateTask = async (req, res) => {
         message: "Task ID is required",
       });
     }
-    const { description, department, task_type, due_date } = req.body;
-    if (!description && !department && !task_type && !due_date) {
-      return sendResponse({
-        res,
-        statusCode: 400,
-        message:
-          "At least one field (description, department, task_type, due_date) is required for update",
-      });
-    }
 
-    const query = `UPDATE daily_tasks
-        SET description = COALESCE($1, description),
-            department = COALESCE($2, department),
-            task_type = COALESCE($3, task_type),
-            due_date = COALESCE($4, due_date)
-        WHERE id = $5
-        RETURNING *`;
-    const result = await pool.query(query, [
-      description,
-      department,
-      task_type,
-      due_date,
-      taskId,
-    ]);
+    const existingResult = await pool.query(
+      `SELECT * FROM daily_tasks WHERE id = $1`,
+      [taskId]
+    );
 
-    if (result.rowCount === 0) {
+    if (!existingResult.rowCount) {
       return sendResponse({
         res,
         statusCode: 404,
         message: "Task not found",
       });
     }
+
+    const existing = existingResult.rows[0];
+    const body = req.body;
+
+    const finalTaskType = String(
+      body.task_type ?? existing.task_type
+    ).trim().toLowerCase();
+
+    const finalScheduleType = String(
+      body.schedule_type ?? existing.schedule_type ?? "DAILY"
+    ).trim().toUpperCase();
+
+    const finalDays = (
+      body.schedule_days ?? existing.schedule_days ?? []
+    ).map(Number);
+
+    const finalDates = (
+      body.schedule_dates ?? existing.schedule_dates ?? []
+    ).map(Number);
+
+    if (!DAILY_TASKS_TYPES.includes(finalTaskType)) {
+      return sendResponse({
+        res,
+        statusCode: 400,
+        message: "Invalid task type",
+      });
+    }
+
+    if (
+      finalTaskType === "delegation_task" &&
+      !(body.due_date ?? existing.due_date)
+    ) {
+      return sendResponse({
+        res,
+        statusCode: 400,
+        message: "Due date is required for delegation tasks",
+      });
+    }
+
+    if (finalTaskType === "daily_task") {
+      if (!["DAILY", "WEEKLY", "MONTHLY"].includes(finalScheduleType)) {
+        return sendResponse({
+          res,
+          statusCode: 400,
+          message: "Invalid schedule type",
+        });
+      }
+
+      if (
+        finalScheduleType === "WEEKLY" &&
+        (!finalDays.length ||
+          finalDays.some(
+            (day) => !Number.isInteger(day) || day < 1 || day > 7
+          ))
+      ) {
+        return sendResponse({
+          res,
+          statusCode: 400,
+          message: "Valid weekdays are required for weekly tasks",
+        });
+      }
+
+      if (
+        finalScheduleType === "MONTHLY" &&
+        (!finalDates.length ||
+          finalDates.some(
+            (date) => !Number.isInteger(date) || date < 1 || date > 31
+          ))
+      ) {
+        return sendResponse({
+          res,
+          statusCode: 400,
+          message: "Valid monthly dates are required for monthly tasks",
+        });
+      }
+    }
+
+    const finalDescription = body.description ?? existing.description;
+    const finalDepartment = body.department ?? existing.department;
+
+    if (!finalDescription || !finalDepartment) {
+      return sendResponse({
+        res,
+        statusCode: 400,
+        message: "Description and department are required",
+      });
+    }
+
+    const finalDueDate =
+      body.due_date !== undefined ? body.due_date : existing.due_date;
+
+    const result = await pool.query(
+      `
+      UPDATE daily_tasks
+      SET
+        description = $1,
+        department = $2,
+        task_type = $3,
+        due_date = $4,
+        schedule_type = $5,
+        schedule_days = $6,
+        schedule_dates = $7,
+        updated_at = NOW()
+      WHERE id = $8
+      RETURNING *;
+      `,
+      [
+        finalDescription,
+        finalDepartment,
+        finalTaskType,
+        finalDueDate,
+        finalTaskType === "daily_task" ? finalScheduleType : "DAILY",
+        finalTaskType === "daily_task" && finalScheduleType === "WEEKLY"
+          ? [...new Set(finalDays)]
+          : [],
+        finalTaskType === "daily_task" && finalScheduleType === "MONTHLY"
+          ? [...new Set(finalDates)]
+          : [],
+        taskId,
+      ]
+    );
 
     return sendResponse({
       res,
@@ -170,19 +332,20 @@ export const updateTask = async (req, res) => {
       data: result.rows[0],
     });
   } catch (err) {
-    console.error(err || "Internal server error during update task");
+    console.error("Update task error:", err);
+
     return sendResponse({
       res,
       statusCode: 500,
-      message: `${err.message || "Internal server error during update task"}`,
+      message: err.message || "Internal server error during update task",
     });
   }
 };
 
 export const getTasksByUserId = async (req, res) => {
   try {
-    console.log("Received request for tasks by user ID:", req.user); // Debugging line
     const { userID } = req.user;
+
     if (!userID) {
       return sendResponse({
         res,
@@ -192,38 +355,87 @@ export const getTasksByUserId = async (req, res) => {
     }
 
     const query = `
-SELECT * FROM daily_tasks
-WHERE user_id =$1
-AND task_type='daily_task'
-ORDER BY created_at DESC`;
+      WITH today AS (
+        SELECT (NOW() AT TIME ZONE 'Asia/Kolkata')::date AS task_date
+      )
+      SELECT t.*
+      FROM daily_tasks t
+      CROSS JOIN today d
+      WHERE
+        t.user_id = $1
+        AND t.task_type = 'daily_task'
+        AND COALESCE(t.is_active, TRUE) = TRUE
+        AND t.start_date::date <= d.task_date
+
+        AND (
+          COALESCE(t.schedule_type, 'DAILY') = 'DAILY'
+
+          OR (
+            t.schedule_type = 'WEEKLY'
+            AND EXTRACT(ISODOW FROM d.task_date)::integer
+                = ANY(COALESCE(t.schedule_days, ARRAY[]::integer[]))
+          )
+
+          OR (
+            t.schedule_type = 'MONTHLY'
+            AND EXISTS (
+              SELECT 1
+              FROM unnest(
+                COALESCE(t.schedule_dates, ARRAY[]::integer[])
+              ) AS selected_dates(day_number)
+              WHERE LEAST(
+                selected_dates.day_number,
+                EXTRACT(
+                  DAY FROM (
+                    date_trunc('month', d.task_date)
+                    + INTERVAL '1 month - 1 day'
+                  )
+                )::integer
+              ) = EXTRACT(DAY FROM d.task_date)::integer
+            )
+          )
+        )
+
+        AND EXTRACT(DOW FROM d.task_date) <> 0
+
+        AND NOT EXISTS (
+          SELECT 1
+          FROM company_holidays h
+          WHERE h.holiday_date = d.task_date
+        )
+
+      ORDER BY t.created_at DESC;
+    `;
 
     const result = await pool.query(query, [userID]);
 
     return sendResponse({
       res,
       statusCode: 200,
-      message: "Tasks fetched successfully",
+      message: "Today's scheduled tasks fetched successfully",
       data: result.rows,
     });
   } catch (err) {
-    console.error(err || "Internal server error during get tasks by user id");
+    console.error("Get tasks by user ID error:", err);
+
     return sendResponse({
       res,
       statusCode: 500,
-      message: `${err.message || "Internal server error during get tasks by user id"}`,
+      message: err.message || "Internal server error",
     });
   }
-};``
-
+};
 
 
 export const completeDailyTask = async (req, res) => {
   const client = await pool.connect();
+  let transactionStarted = false;
 
   try {
     const { taskId } = req.body;
-    const { userID } = req.user;
+    const { userID } = req.user || {};
 
+    // 1. Basic validation
     if (!taskId) {
       return sendResponse({
         res,
@@ -241,18 +453,32 @@ export const completeDailyTask = async (req, res) => {
     }
 
     await client.query("BEGIN");
+    transactionStarted = true;
 
-    // Lock the task row to prevent concurrent completion
+    // 2. Lock task row
     const checkResult = await client.query(
-      `SELECT id, user_id, task_type, effective_due_date, is_active
-       FROM daily_tasks
-       WHERE id = $1 AND user_id = $2
-       FOR UPDATE`,
+      `
+      SELECT
+        id,
+        user_id,
+        task_type,
+        is_active,
+        start_date,
+        effective_due_date,
+        schedule_type,
+        schedule_days,
+        schedule_dates
+      FROM daily_tasks
+      WHERE id = $1
+        AND user_id = $2
+      FOR UPDATE
+      `,
       [taskId, userID]
     );
 
     if (checkResult.rowCount === 0) {
       await client.query("ROLLBACK");
+      transactionStarted = false;
 
       return sendResponse({
         res,
@@ -262,10 +488,15 @@ export const completeDailyTask = async (req, res) => {
     }
 
     const taskData = checkResult.rows[0];
-    const task_type = taskData.task_type;
 
-    if (!DAILY_TASKS_TYPES.includes(task_type)) {
+    const taskType = String(taskData.task_type || "")
+      .trim()
+      .toLowerCase();
+
+    // 3. Validate task type
+    if (!DAILY_TASKS_TYPES.includes(taskType)) {
       await client.query("ROLLBACK");
+      transactionStarted = false;
 
       return sendResponse({
         res,
@@ -274,27 +505,29 @@ export const completeDailyTask = async (req, res) => {
       });
     }
 
-    // Delegation task cannot be completed again
-    if (
-      task_type === "delegation_task" &&
-      !taskData.is_active
-    ) {
+    // 4. Validate active status
+    if (!taskData.is_active) {
       await client.query("ROLLBACK");
+      transactionStarted = false;
 
       return sendResponse({
         res,
         statusCode: 409,
-        message: "Delegation task is already completed",
+        message:
+          taskType === "delegation_task"
+            ? "Delegation task is already completed"
+            : "This task is inactive",
       });
     }
 
     let taskDate;
 
-    if (task_type === "daily_task") {
-      // India business date
-      const dateResult = await client.query(
-        `SELECT (NOW() AT TIME ZONE 'Asia/Kolkata')::date AS task_date`
-      );
+    // 5. Get task completion date
+    if (taskType === "daily_task") {
+      const dateResult = await client.query(`
+        SELECT
+          (NOW() AT TIME ZONE 'Asia/Kolkata')::date AS task_date
+      `);
 
       taskDate = dateResult.rows[0].task_date;
     } else {
@@ -303,6 +536,7 @@ export const completeDailyTask = async (req, res) => {
 
     if (!taskDate) {
       await client.query("ROLLBACK");
+      transactionStarted = false;
 
       return sendResponse({
         res,
@@ -311,27 +545,137 @@ export const completeDailyTask = async (req, res) => {
       });
     }
 
-    // Insert completion log
+    // 6. Validate daily task schedule
+    if (taskType === "daily_task") {
+      const scheduleType = String(
+        taskData.schedule_type || "DAILY"
+      )
+        .trim()
+        .toUpperCase();
+
+      const scheduleDays = (
+        taskData.schedule_days || []
+      ).map(Number);
+
+      const scheduleDates = (
+        taskData.schedule_dates || []
+      ).map(Number);
+
+      if (!["DAILY", "WEEKLY", "MONTHLY"].includes(scheduleType)) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return sendResponse({
+          res,
+          statusCode: 400,
+          message: "Invalid task schedule",
+        });
+      }
+
+      // Check whether today is an actual scheduled date
+      const scheduleResult = await client.query(
+        `
+        SELECT (
+          -- Task must have started
+          $1::date >= $2::date
+
+          -- Sunday is excluded
+          AND EXTRACT(ISODOW FROM $1::date)::integer <> 7
+
+          -- Company holidays are excluded
+          AND NOT EXISTS (
+            SELECT 1
+            FROM company_holidays h
+            WHERE h.holiday_date = $1::date
+          )
+
+          -- Schedule validation
+          AND (
+            -- Every working day
+            $3::text = 'DAILY'
+
+            OR
+
+            -- Selected weekdays only
+            (
+              $3::text = 'WEEKLY'
+              AND EXTRACT(ISODOW FROM $1::date)::integer
+                  = ANY($4::integer[])
+            )
+
+            OR
+
+            -- Selected monthly dates
+            -- Missing dates fall back to month's last day
+            (
+              $3::text = 'MONTHLY'
+              AND EXISTS (
+                SELECT 1
+                FROM unnest($5::integer[]) AS selected_dates(day_number)
+                WHERE LEAST(
+                  selected_dates.day_number,
+                  EXTRACT(
+                    DAY FROM (
+                      date_trunc('month', $1::date)
+                      + INTERVAL '1 month - 1 day'
+                    )
+                  )::integer
+                ) = EXTRACT(DAY FROM $1::date)::integer
+              )
+            )
+          )
+        ) AS is_scheduled
+        `,
+        [
+          taskDate,
+          taskData.start_date,
+          scheduleType,
+          scheduleDays,
+          scheduleDates,
+        ]
+      );
+
+      if (!scheduleResult.rows[0].is_scheduled) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return sendResponse({
+          res,
+          statusCode: 400,
+          message: "This task is not scheduled for today",
+        });
+      }
+    }
+
+    // 7. Insert completion log
     const result = await client.query(
-      `INSERT INTO daily_tasks_logs
-       (task_id, task_type, task_date, completed_at)
-       VALUES ($1, $2, $3, NOW())
-       RETURNING *`,
-      [taskId, task_type, taskDate]
+      `
+      INSERT INTO daily_tasks_logs
+        (task_id, task_type, task_date, completed_at)
+      VALUES
+        ($1, $2, $3, NOW())
+      RETURNING *
+      `,
+      [taskId, taskType, taskDate]
     );
 
-    // Deactivate completed delegation task
-    if (task_type === "delegation_task") {
+    // 8. Deactivate completed delegation task
+    if (taskType === "delegation_task") {
       await client.query(
-        `UPDATE daily_tasks
-         SET is_active = FALSE,
-             updated_at = NOW()
-         WHERE id = $1`,
+        `
+        UPDATE daily_tasks
+        SET
+          is_active = FALSE,
+          updated_at = NOW()
+        WHERE id = $1
+        `,
         [taskId]
       );
     }
 
+    // 9. Commit transaction
     await client.query("COMMIT");
+    transactionStarted = false;
 
     return sendResponse({
       res,
@@ -341,7 +685,9 @@ export const completeDailyTask = async (req, res) => {
     });
 
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (transactionStarted) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
 
     console.error("Complete task error:", err);
 
@@ -363,6 +709,7 @@ export const completeDailyTask = async (req, res) => {
     client.release();
   }
 };
+
 
 
 export const getPerformanceOfEmployee = async (req, res) => {
@@ -426,12 +773,19 @@ export const getPerformanceOfEmployee = async (req, res) => {
           t.department,
           dr.task_date,
           'daily_task' AS task_type
+
         FROM daily_tasks t
         CROSS JOIN date_range dr
+
         WHERE
           t.user_id = $1
           AND t.task_type = 'daily_task'
+
+          -- Task must have started
           AND t.start_date::date <= dr.task_date
+
+          -- Active tasks show scheduled occurrences.
+          -- Inactive tasks retain only previously completed occurrences.
           AND (
             t.is_active = TRUE
             OR EXISTS (
@@ -442,11 +796,63 @@ export const getPerformanceOfEmployee = async (req, res) => {
                 AND l.task_date = dr.task_date
             )
           )
-          AND EXTRACT(DOW FROM dr.task_date) <> 0
+
+          -- Exclude Sundays
+          AND EXTRACT(ISODOW FROM dr.task_date)::integer <> 7
+
+          -- Exclude company holidays
           AND NOT EXISTS (
             SELECT 1
             FROM company_holidays h
             WHERE h.holiday_date = dr.task_date
+          )
+
+          -- Schedule-wise occurrence filtering
+          AND (
+            -- DAILY: Every working day
+            COALESCE(t.schedule_type, 'DAILY') = 'DAILY'
+
+            OR
+
+            -- WEEKLY: Only selected weekdays
+            (
+              t.schedule_type = 'WEEKLY'
+              AND EXTRACT(ISODOW FROM dr.task_date)::integer
+                  = ANY(
+                    COALESCE(
+                      t.schedule_days,
+                      ARRAY[]::integer[]
+                    )
+                  )
+            )
+
+            OR
+
+            -- MONTHLY: Only selected dates.
+            -- If selected date doesn't exist in a month,
+            -- use the month's last date.
+            (
+              t.schedule_type = 'MONTHLY'
+              AND EXISTS (
+                SELECT 1
+                FROM unnest(
+                  COALESCE(
+                    t.schedule_dates,
+                    ARRAY[]::integer[]
+                  )
+                ) AS selected_dates(day_number)
+
+                WHERE LEAST(
+                  selected_dates.day_number,
+                  EXTRACT(
+                    DAY FROM (
+                      date_trunc('month', dr.task_date)
+                      + INTERVAL '1 month - 1 day'
+                    )
+                  )::integer
+                ) = EXTRACT(DAY FROM dr.task_date)::integer
+              )
+            )
           )
       ),
 
@@ -458,7 +864,9 @@ export const getPerformanceOfEmployee = async (req, res) => {
           t.department,
           COALESCE(t.effective_due_date, t.due_date) AS task_date,
           'delegation_task' AS task_type
+
         FROM daily_tasks t
+
         WHERE
           t.user_id = $1
           AND t.task_type = 'delegation_task'
@@ -468,7 +876,9 @@ export const getPerformanceOfEmployee = async (req, res) => {
 
       all_occurrences AS (
         SELECT * FROM daily_occurrences
+
         UNION ALL
+
         SELECT * FROM delegation_occurrences
       ),
 
@@ -480,12 +890,16 @@ export const getPerformanceOfEmployee = async (req, res) => {
           o.department,
           o.task_date,
           o.task_type,
+
           CASE
             WHEN l.id IS NOT NULL THEN 'COMPLETED'
             ELSE 'NOT_COMPLETED'
           END AS status,
+
           l.completed_at
+
         FROM all_occurrences o
+
         LEFT JOIN daily_tasks_logs l
           ON l.task_id = o.task_id
           AND l.task_type = o.task_type
@@ -510,7 +924,9 @@ export const getPerformanceOfEmployee = async (req, res) => {
         task_type,
         status,
         completed_at
+
       FROM performance_logs
+
       ORDER BY task_date ASC, task_id ASC;
     `;
 
@@ -541,15 +957,14 @@ export const getPerformanceOfEmployee = async (req, res) => {
 
     const pending = assigned - completed;
 
+    const todayIndia = new Date().toLocaleDateString("en-CA", {
+      timeZone: "Asia/Kolkata",
+    });
+
     const overdueTasks = performanceLogs.filter(
       (task) =>
         task.status === "NOT_COMPLETED" &&
-        new Date(`${task.taskDate}T00:00:00`) <
-          new Date(
-            new Date().toLocaleDateString("en-CA", {
-              timeZone: "Asia/Kolkata",
-            }) + "T00:00:00"
-          )
+        String(task.taskDate).slice(0, 10) < todayIndia
     );
 
     const completionPercentage =
@@ -601,16 +1016,16 @@ export const getPerformanceOfEmployee = async (req, res) => {
 };
 
 
-export const getAllActiveDelegationTask = async(req,res)=>{
-  try{
-    const {userID} = req.user;
-    
-    if(!userID){
+export const getAllActiveDelegationTask = async (req, res) => {
+  try {
+    const { userID } = req.user;
+
+    if (!userID) {
       return sendResponse({
         res,
-        statusCode:400,
-        message:"user ID is required "
-      })
+        statusCode: 400,
+        message: "user ID is required ",
+      });
     }
 
     const query = `
@@ -624,18 +1039,18 @@ export const getAllActiveDelegationTask = async(req,res)=>{
     WHERE dl.task_id = dt.id
     AND dl.task_type = 'delegation_task')
     ORDER BY dt.due_date ASC, dt.created_at DESC;
-    `
+    `;
 
-    const result = await pool.query(query,[userID]);
-    console.log("resultsss :",result.rows)
+    const result = await pool.query(query, [userID]);
+    console.log("resultsss :", result.rows);
     return sendResponse({
       res,
-      statusCode:200,
-      message:"Active delegation tasks fetced successfully",
-      data:result.rows,
-    })
-  }catch(err){
-console.error("Get active delegation tasks error:", err);
+      statusCode: 200,
+      message: "Active delegation tasks fetced successfully",
+      data: result.rows,
+    });
+  } catch (err) {
+    console.error("Get active delegation tasks error:", err);
 
     return sendResponse({
       res,
@@ -643,8 +1058,7 @@ console.error("Get active delegation tasks error:", err);
       message: err.message || "Internal server error",
     });
   }
-  }
-
+};
 
 export const getAllEmployeesPerformance = async (req, res) => {
   try {
