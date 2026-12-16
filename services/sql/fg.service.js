@@ -665,20 +665,21 @@ export const releaseFinishedGoodsReservation = async ({
       );
     }
 
-    // Mark old reservation released
-    await client.query(
-      `
-        UPDATE fg_stock_reservations
-        SET
-          released_qty_meter =
-            COALESCE(released_qty_meter, 0) + $1,
-          remaining_reserved_qty_meter = 0,
-          status = 'RELEASED',
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = $2
-      `,
-      [remainingQty, reservation.id],
-    );
+  
+// Mark old reservation released
+await client.query(
+  `
+    UPDATE fg_stock_reservations
+    SET
+      released_qty_meter =
+        COALESCE(released_qty_meter, 0) + $1,
+      status = 'RELEASED',
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = $2
+  `,
+  [remainingQty, reservation.id],
+);
+
   }
 
   return {

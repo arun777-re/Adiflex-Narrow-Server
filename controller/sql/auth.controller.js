@@ -188,7 +188,8 @@ export const deleteUser = async (req, res) => {
 // --------------------------------------------------
 export const updateUser = async (req, res) => {
   try {
-
+console.log("req.body",req.body)
+console.log("req.body",req.params)
     const userId = Number(req.params.id);
 
     if (!Number.isSafeInteger(userId) || userId <= 0) {
@@ -200,7 +201,7 @@ export const updateUser = async (req, res) => {
       });
     }
 
-    const { userID, name, password, role, division, department, is_active } =
+    const { userID, name, password, role, division, department, is_active,senior_id } =
       req.body;
 
     if (
@@ -210,7 +211,8 @@ export const updateUser = async (req, res) => {
       role === undefined &&
       division === undefined &&
       department === undefined &&
-      is_active === undefined
+      is_active === undefined && 
+      senior_id === undefined
     ) {
       return sendResponse({
         res,
