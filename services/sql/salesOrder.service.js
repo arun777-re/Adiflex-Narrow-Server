@@ -497,33 +497,35 @@ export const updateSalesOrderService = async ({
         productionQty = quantityInMeter;
       }
 
-      // 7G. Update pending production cycle SKU and product name
-      if (productionResult.rows.length === 1) {
-        await client.query(
-          `
-            UPDATE production_master
-            SET
-              sku_code = $1,
-              product_name = $2,
-              production_target_qty = $3,
-              cycle_remaining_production_qty = $3,
-              so_qty = $4,
-              available_in_stock = $5,
-              customer = $6,
-              updated_at = NOW()
-            WHERE id = $6
-          `,
-          [
-            newSku,
-            product.product_name,
-            productionQty,
-            quantityInMeter,
-            availableStock,
-            productionResult.rows[0].id,
-            customer || null,
-          ],
-        );
-      }
+     
+// 7G. Update pending production cycle SKU and product name
+if (productionResult.rows.length === 1) {
+  await client.query(
+    `
+      UPDATE production_master
+      SET
+        sku_code = $1,
+        product_name = $2,
+        production_target_qty = $3,
+        cycle_remaining_production_qty = $3,
+        so_qty = $4,
+        available_in_stock = $5,
+        customer = $7,
+        updated_at = NOW()
+      WHERE id = $6
+    `,
+    [
+      newSku,
+      product.product_name,
+      productionQty,
+      quantityInMeter,
+      availableStock,
+      productionResult.rows[0].id,
+      customer || null,
+    ],
+  );
+}
+
     }
 
     // =====================================================

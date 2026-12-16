@@ -74,7 +74,7 @@ export const createTaskService = async ({
         }).catch((err)=>{
           console.error("❌ Delegation notification failed:", err)
         });
-    }
+    } 
 
     return data;
 
