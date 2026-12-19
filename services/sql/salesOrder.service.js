@@ -21,8 +21,35 @@ export const getSalesOrdersService = async ({
   endDate = null,
   division = "ALL",
   customer = "ALL",
+  soNo = "ALL",
+  route = "ALL",
+  status = "ALL",
+  page = 1,
+  limit = 50,
 }) => {
-  const query = `
+  const currentPage = Math.max(1, Number(page) || 1);
+  const pageSize = Math.min(100, Math.max(1, Number(limit) || 50));
+  const offset = (currentPage - 1) * pageSize;
+
+  // Normalize status
+  const normalizedStatus = ["PENDING", "COMPLETED"].includes(
+    String(status).trim().toUpperCase(),
+  )
+    ? String(status).trim().toUpperCase()
+    : "ALL";
+
+  const filterParams = [
+    startDate || null, // $1
+    endDate || null, // $2
+    division || "ALL", // $3
+    customer || "ALL", // $4
+    soNo || "ALL", // $5
+    route || "ALL", // $6
+    normalizedStatus, // $7
+  ];
+
+  // 1. Apply existing Sales Order filters
+  const filteredOrdersCTE = `
     WITH filtered_orders AS (
       SELECT so.*
       FROM sales_orders so
@@ -34,12 +61,12 @@ export const getSalesOrdersService = async ({
         )
 
         AND (
-          COALESCE(NULLIF($4::text, ''), 'ALL') = 'ALL'
+          COALESCE(NULLIF(TRIM($4::text), ''), 'ALL') = 'ALL'
           OR UPPER(TRIM(so.customer)) = UPPER(TRIM($4))
         )
 
         AND (
-          COALESCE(NULLIF($3::text, ''), 'ALL') = 'ALL'
+          COALESCE(NULLIF(TRIM($3::text), ''), 'ALL') = 'ALL'
           OR EXISTS (
             SELECT 1
             FROM sales_items si
@@ -47,26 +74,98 @@ export const getSalesOrdersService = async ({
               AND UPPER(TRIM(si.division)) = UPPER(TRIM($3))
           )
         )
+
+        AND (
+          COALESCE(NULLIF(TRIM($5::text), ''), 'ALL') = 'ALL'
+          OR UPPER(TRIM(so.so_no)) LIKE
+             '%' || UPPER(TRIM($5)) || '%'
+        )
+
+        AND (
+          COALESCE(NULLIF(TRIM($6::text), ''), 'ALL') = 'ALL'
+          OR UPPER(TRIM(COALESCE(so.route, ''))) LIKE
+             '%' || UPPER(TRIM($6)) || '%'
+        )
     ),
 
-    order_summary AS (
+    -- 2. Filter individual Sales Items
+filtered_items AS (
       SELECT
-        COUNT(*) FILTER (
-          WHERE LOWER(TRIM(COALESCE(overall_status, ''))) = 'completed'
-        ) AS completed_orders,
+        si.id AS sales_item_id,
+        si.sales_order_id,
+        fo.order_date
+      FROM sales_items si
+      INNER JOIN filtered_orders fo
+        ON fo.id = si.sales_order_id
+      WHERE
+        (
+          COALESCE(NULLIF(TRIM($3::text), ''), 'ALL') = 'ALL'
+          OR UPPER(TRIM(si.division)) = UPPER(TRIM($3))
+        )
 
-        COUNT(*) FILTER (
-          WHERE LOWER(TRIM(COALESCE(overall_status, ''))) <> 'completed'
-        ) AS total_pending_orders
+        AND (
+          $7 = 'ALL'
 
-      FROM filtered_orders
-    ),
+          OR (
+            $7 = 'PENDING'
+            AND COALESCE(si.dispatched_qty, 0)
+                < COALESCE(si.item_qty_meter, 0)
+          )
 
-    limited_orders AS (
-      SELECT *
-      FROM filtered_orders
-      ORDER BY order_date DESC, id DESC
-      LIMIT 200
+          OR (
+            $7 = 'COMPLETED'
+            AND COALESCE(si.dispatched_qty, 0)
+                >= COALESCE(si.item_qty_meter, 0)
+          )
+        )
+    )
+  `;
+
+  // 3. Count matching Sales Items
+  const countQuery = `
+    ${filteredOrdersCTE}
+    SELECT COUNT(*)::int AS total_items
+    FROM filtered_items;
+  `;
+
+  const countResult = await pool.query(countQuery, filterParams);
+  const totalOrders = countResult.rows[0]?.total_items || 0;
+
+  // 4. Summary based on all matching Sales Items
+  // Status selection does not change the summary.
+  const summaryQuery = `
+    ${filteredOrdersCTE}
+    SELECT
+      COUNT(*) FILTER (
+        WHERE COALESCE(si.dispatched_qty, 0)
+              >= COALESCE(si.item_qty_meter, 0)
+      )::int AS completed_orders,
+
+      COUNT(*) FILTER (
+        WHERE COALESCE(si.dispatched_qty, 0)
+              < COALESCE(si.item_qty_meter, 0)
+      )::int AS total_pending_orders
+
+    FROM filtered_items fi
+    INNER JOIN sales_items si
+      ON si.id = fi.sales_item_id;
+  `;
+
+  const summaryResult = await pool.query(summaryQuery, filterParams);
+  const summary = summaryResult.rows[0];
+
+  // 5. Paginate matching Sales Items
+  const dataQuery = `
+    ${filteredOrdersCTE},
+
+    limited_items AS (
+      SELECT
+        sales_item_id,
+        sales_order_id,
+        order_date
+      FROM filtered_items
+      ORDER BY order_date DESC, sales_order_id DESC, sales_item_id DESC
+      LIMIT $8 OFFSET $9
     )
 
     SELECT
@@ -111,38 +210,42 @@ export const getSalesOrdersService = async ({
 
       lo.billing_location,
       lo.shipping_location,
-
       lo.committed_date,
 
       lo.cancelled_at,
       lo.cancelled_by,
-      lo.cancellation_reason,
+      lo.cancellation_reason
 
-      os.total_pending_orders,
-      os.completed_orders
+    FROM limited_items li
 
-    FROM limited_orders lo
+    INNER JOIN sales_orders lo
+      ON lo.id = li.sales_order_id
 
-    LEFT JOIN sales_items si
-      ON si.sales_order_id = lo.id
-      AND (
-        COALESCE(NULLIF($3::text, ''), 'ALL') = 'ALL'
-        OR UPPER(TRIM(si.division)) = UPPER(TRIM($3))
-      )
+    INNER JOIN sales_items si
+      ON si.id = li.sales_item_id
 
-    CROSS JOIN order_summary os
-
-    ORDER BY lo.order_date DESC, lo.id DESC, si.id;
+    ORDER BY
+      li.order_date DESC,
+      li.sales_order_id DESC,
+      li.sales_item_id DESC;
   `;
 
-  const { rows } = await pool.query(query, [
-    startDate || null,
-    endDate || null,
-    division || "ALL",
-    customer || "ALL",
+  const dataResult = await pool.query(dataQuery, [
+    ...filterParams,
+    pageSize, // $8
+    offset, // $9
   ]);
 
-  return rows;
+  return {
+    rows: dataResult.rows,
+    pagination: {
+      totalOrders,
+      currentPage,
+      limit: pageSize,
+      totalPages: Math.ceil(totalOrders / pageSize),
+    },
+    summary,
+  };
 };
 
 // update sales order service
@@ -164,7 +267,7 @@ export const updateSalesOrderService = async ({
   remarks,
   customer,
   party_po,
-  rateAdjustedBy
+  rateAdjustedBy,
 }) => {
   const client = await pool.connect();
   try {
@@ -213,8 +316,6 @@ export const updateSalesOrderService = async ({
 
     const item = itemResult.rows[0];
     const itemId = item.id;
-
-
 
     const oldSku = String(item.sku_code || "")
       .trim()
@@ -497,11 +598,10 @@ export const updateSalesOrderService = async ({
         productionQty = quantityInMeter;
       }
 
-     
-// 7G. Update pending production cycle SKU and product name
-if (productionResult.rows.length === 1) {
-  await client.query(
-    `
+      // 7G. Update pending production cycle SKU and product name
+      if (productionResult.rows.length === 1) {
+        await client.query(
+          `
       UPDATE production_master
       SET
         sku_code = $1,
@@ -514,28 +614,27 @@ if (productionResult.rows.length === 1) {
         updated_at = NOW()
       WHERE id = $6
     `,
-    [
-      newSku,
-      product.product_name,
-      productionQty,
-      quantityInMeter,
-      availableStock,
-      productionResult.rows[0].id,
-      customer || null,
-    ],
-  );
-}
-
+          [
+            newSku,
+            product.product_name,
+            productionQty,
+            quantityInMeter,
+            availableStock,
+            productionResult.rows[0].id,
+            customer || null,
+          ],
+        );
+      }
     }
 
     // =====================================================
     // 8. UPDATE SALES ITEM
     // =====================================================
-       const isRateAdjusted =
+    const isRateAdjusted =
       Number(currentRate) !== Number(item.item_rate) ||
       Number(currentAdjustment) !== Number(item.rate_adjustment);
-      await client.query(
-        `
+    await client.query(
+      `
         UPDATE sales_items
         SET
           sku_code = $1,
@@ -563,25 +662,25 @@ if (productionResult.rows.length === 1) {
         updated_at = NOW()
         WHERE id = $13
       `,
-        [
-          newSku,
-          product.product_name,
-          product.division,
-          quantity,
-          quantityInMeter,
-          selectedUnit,
-          currentRate,
-          currentAdjustment,
-          calculatedFinalRate,
-          calculatedAmount,
-          availableStock,
-          productionQty,
-          itemId,
-          remarks ?? null,
-          isRateAdjusted,
-          rateAdjustedBy
-        ],
-      );
+      [
+        newSku,
+        product.product_name,
+        product.division,
+        quantity,
+        quantityInMeter,
+        selectedUnit,
+        currentRate,
+        currentAdjustment,
+        calculatedFinalRate,
+        calculatedAmount,
+        availableStock,
+        productionQty,
+        itemId,
+        remarks ?? null,
+        isRateAdjusted,
+        rateAdjustedBy,
+      ],
+    );
 
     // =====================================================
     // 9. UPDATE SALES ORDER HEADER
@@ -607,7 +706,7 @@ if (productionResult.rows.length === 1) {
         orderId,
         orderReceivedBy ?? null,
         customer,
-        party_po
+        party_po,
       ],
     );
 
@@ -1522,13 +1621,13 @@ export const createCancellationRequestService = async ({ payload, user }) => {
     // Packed production cannot be cancelled.
     // Dispatched quantity may already be included in packed quantity,
     // so use the greater value instead of adding both.
-   // Only dispatched quantity is protected from cancellation.
-const protectedQty = dispatchedQty;
+    // Only dispatched quantity is protected from cancellation.
+    const protectedQty = dispatchedQty;
 
-const cancellableQty = Math.max(
-  orderedQty - alreadyCancelledQty - protectedQty,
-  0
-);
+    const cancellableQty = Math.max(
+      orderedQty - alreadyCancelledQty - protectedQty,
+      0,
+    );
 
     if (requestedQty > cancellableQty + 0.001) {
       throw createCancellationError(
@@ -1676,8 +1775,8 @@ const cancellableQty = Math.max(
 
       if (releaseQty <= 0.001) continue;
 
-    await client.query(
-  `
+      await client.query(
+        `
     UPDATE fg_stock_reservations
     SET
       released_qty_meter =
@@ -1695,8 +1794,8 @@ const cancellableQty = Math.max(
       updated_at = NOW()
     WHERE id = $1
   `,
-  [reservation.id, releaseQty],
-);
+        [reservation.id, releaseQty],
+      );
 
       await client.query(
         `

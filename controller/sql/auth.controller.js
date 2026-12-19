@@ -202,7 +202,7 @@ console.log("req.body",req.params)
     }
 
     const { userID, name, password, role, division, department, is_active,senior_id } =
-      req.body;
+      req.body.payload;
 
     if (
       userID === undefined &&

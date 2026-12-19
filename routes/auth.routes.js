@@ -10,7 +10,7 @@ router.post('/login',login);
 
 router.delete('/delete',authMiddleware,requireAdmin,deleteUser);
 
-router.patch('/update',authMiddleware,requireAdmin,updateUser);
+router.patch('/update/:id',authMiddleware,requireAdmin,updateUser);
 
 router.post('/create',authMiddleware,requireAdmin,createUser);
 router.get('/all-users',authMiddleware,requireAdmin,getAllUsers);
