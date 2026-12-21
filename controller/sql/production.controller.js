@@ -130,7 +130,7 @@ export const getAllProduction = async (req, res) => {
 };
 
 // Quality / Finishing Supervisor
-
+// this functionallity is currently abondoned
 export const getAllQualitySupervisorOrders = async (req, res) => {
   try {
     const normalizedDivision = String(req.params.division || "all")
@@ -295,6 +295,7 @@ export const getAllQualitySupervisorOrders = async (req, res) => {
 };
 
 // Packing Supervisor
+// this functionallity is currently abondoned
 export const getAllPackingSupervisorOrders = async (req, res) => {
   try {
     const { division = "all" } = req.params;

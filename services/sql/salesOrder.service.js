@@ -120,6 +120,16 @@ filtered_items AS (
         )
     )
   `;
+  // all unique customers
+  const customersQuery = `
+  SELECT DISTINCT
+  TRIM(customer) AS customer
+  FROM sales_orders
+  WHERE customer IS NOT NULL AND TRIM(customer) <> ''
+  ORDER BY customer ASC`;
+  const customerResult = await pool.query(customersQuery);
+
+  const customers = customerResult.rows.map((row) => row.customer);
 
   // 3. Count matching Sales Items
   const countQuery = `
@@ -235,7 +245,6 @@ filtered_items AS (
     pageSize, // $8
     offset, // $9
   ]);
-
   return {
     rows: dataResult.rows,
     pagination: {
@@ -245,6 +254,7 @@ filtered_items AS (
       totalPages: Math.ceil(totalOrders / pageSize),
     },
     summary,
+    customers,
   };
 };
 
