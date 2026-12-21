@@ -237,14 +237,13 @@ const getActorId = (updatedBy, user) =>
   updatedBy || user.id || user.userId || null;
 
 
+// complete production service 
 export const completeProductionService = async ({ client, payload, user }) => {
   const {
     productionId,
     cycleID,
     process,
     releaseQty,
-    wastageQty,
-    actualQtyAtPacking,
     updatedBy,
   } = payload;
 
@@ -267,7 +266,7 @@ export const completeProductionService = async ({ client, payload, user }) => {
 
   const production = productionResult.rows[0];
 
-  // 2. Find first stage
+  // 2. Find first production stage
   const firstStageResult = await client.query(
     `
       SELECT stage_code
@@ -294,23 +293,22 @@ export const completeProductionService = async ({ client, payload, user }) => {
   }
 
   const isFirstStage = stageCode === firstStageCode;
-
   const currentIndex = PRODUCTION_STAGES.indexOf(stageCode);
 
   if (currentIndex === -1) {
     throw createHttpError(400, `Unknown production stage: ${stageCode}`);
   }
 
-  // FINISHING, QUALITY (Checking), ROLLING are automatic.
+  // 3. FINISHING, QUALITY, ROLLING and PACKING are automatic.
   const machineIndex = PRODUCTION_STAGES.indexOf("MACHINE");
   const packingIndex = PRODUCTION_STAGES.indexOf("PACKING");
 
   const automaticStages = PRODUCTION_STAGES.slice(
     machineIndex + 1,
-    packingIndex,
+    packingIndex + 1,
   );
 
-  // 3. Hidden stages cannot be completed manually.
+  // Automatic stages cannot be completed manually.
   if (automaticStages.includes(stageCode)) {
     throw createHttpError(
       400,
@@ -358,7 +356,7 @@ export const completeProductionService = async ({ client, payload, user }) => {
   }
 
   // =====================================================
-  // 5. MACHINE: PARTIAL RELEASE + AUTOMATIC STAGES
+  // 5. MACHINE: RELEASE + AUTOMATIC STAGES + DIRECT FG
   // =====================================================
 
   if (stageCode === "MACHINE") {
@@ -407,7 +405,7 @@ export const completeProductionService = async ({ client, payload, user }) => {
       ? "COMPLETED"
       : "PARTIALLY_RELEASED";
 
-    // Update MACHINE only. Existing upstream flow remains unchanged.
+    // Update MACHINE
     await updateCurrentStage(client, {
       stageId: stage.id,
       releasedQty: machineNewReleasedQty,
@@ -419,10 +417,10 @@ export const completeProductionService = async ({ client, payload, user }) => {
       updatedBy: actorId,
     });
 
-    // ---------------------------------------------
-    // Automatically process FINISHING, QUALITY,
-    // ROLLING for this machine release quantity.
-    // ---------------------------------------------
+    // =====================================================
+    // Automatically complete FINISHING, QUALITY, ROLLING,
+    // PACKING for this machine release quantity.
+    // =====================================================
 
     for (const automaticStageCode of automaticStages) {
       const automaticStageResult = await lockNextProductionStage(
@@ -440,7 +438,9 @@ export const completeProductionService = async ({ client, payload, user }) => {
 
       const automaticStage = automaticStageResult.rows[0];
 
-      if (String(automaticStage.status).toUpperCase() === "CANCELLED") {
+      if (
+        String(automaticStage.status || "").toUpperCase() === "CANCELLED"
+      ) {
         throw createHttpError(
           400,
           `${automaticStageCode} stage is cancelled`,
@@ -470,6 +470,7 @@ export const completeProductionService = async ({ client, payload, user }) => {
         );
       }
 
+      // Increment accepted and released quantities.
       const updatedAcceptedQty =
         automaticAcceptedQty + machineReleaseQty;
 
@@ -499,278 +500,90 @@ export const completeProductionService = async ({ client, payload, user }) => {
           ? "COMPLETED"
           : "PARTIALLY_RELEASED";
 
-      // Increment accepted and released quantities.
-      // Do not overwrite previous machine release quantities.
-    await client.query(
-  `
-    UPDATE production_stage_runs
-    SET
-      accepted_qty = $1,
-      released_qty = $2,
-      remaining_qty = $3,
-      pending_input_qty = $4,
-      status = $5::VARCHAR,
-      updated_by = $6,
-      completed_at = CASE
-        WHEN $5::VARCHAR = 'COMPLETED'
-          THEN CURRENT_TIMESTAMP
-        ELSE completed_at
-      END,
-      updated_at = CURRENT_TIMESTAMP
-    WHERE id = $7
-  `,
-  [
-    updatedAcceptedQty,
-    updatedReleasedQty,
-    remainingQty,
-    pendingInputQty,
-    automaticStatus,
-    actorId,
-    automaticStage.id,
-  ],
-);
-    }
-
-    // ---------------------------------------------
-    // Transfer the same machine release quantity
-    // directly to PACKING.
-    // ---------------------------------------------
-
-    const packingResult = await lockNextProductionStage(
-      client,
-      production.id,
-      "PACKING",
-    );
-
-    if (packingResult.rowCount === 0) {
-      throw createHttpError(400, "PACKING stage not found");
-    }
-
-    const packing = packingResult.rows[0];
-
-    if (String(packing.status).toUpperCase() === "CANCELLED") {
-      throw createHttpError(400, "PACKING stage is cancelled");
-    }
-
-    const packingInputQty = Number(packing.input_qty || 0);
-    const packingAcceptedQty = Number(packing.accepted_qty || 0);
-    const packingReleasedQty = Number(packing.released_qty || 0);
-
-    const updatedPackingAcceptedQty =
-      packingAcceptedQty + machineReleaseQty;
-
-    if (updatedPackingAcceptedQty > packingInputQty + TOLERANCE) {
-      throw createHttpError(
-        400,
-        "PACKING received quantity exceeds planned input",
+      // Update automatic stage
+      await client.query(
+        `
+          UPDATE production_stage_runs
+          SET
+            accepted_qty = $1,
+            released_qty = $2,
+            remaining_qty = $3,
+            pending_input_qty = $4,
+            status = $5::VARCHAR,
+            updated_by = $6,
+            completed_at = CASE
+              WHEN $5::VARCHAR = 'COMPLETED'
+                THEN CURRENT_TIMESTAMP
+              ELSE completed_at
+            END,
+            updated_at = CURRENT_TIMESTAMP
+          WHERE id = $7
+        `,
+        [
+          updatedAcceptedQty,
+          updatedReleasedQty,
+          remainingQty,
+          pendingInputQty,
+          automaticStatus,
+          actorId,
+          automaticStage.id,
+        ],
       );
+
+      // PACKING actual quantity is automatically equal to MACHINE release.
+      if (automaticStageCode === "PACKING") {
+        await client.query(
+          `
+            UPDATE production_stage_runs
+            SET
+              actual_qty_at_packing =
+                COALESCE(actual_qty_at_packing, 0) + $1,
+              updated_at = CURRENT_TIMESTAMP
+            WHERE id = $2
+          `,
+          [machineReleaseQty, automaticStage.id],
+        );
+      }
     }
 
-    const packingRemainingQty = Math.max(
-      0,
-      updatedPackingAcceptedQty - packingReleasedQty,
-    );
+    // =====================================================
+    // Directly add MACHINE released quantity to Finished Goods.
+    // This also updates production total, sales item and
+    // existing CUSTOMER reservation through the helper.
+    // =====================================================
 
-    const packingPendingInputQty = Math.max(
-      0,
-      packingInputQty - updatedPackingAcceptedQty,
-    );
-
-    const packingStatus =
-      packingRemainingQty <= TOLERANCE &&
-      packingPendingInputQty <= TOLERANCE
-        ? "COMPLETED"
-        : packingReleasedQty > 0
-          ? "PARTIALLY_RELEASED"
-          : "IN_PROGRESS";
-
-    await updateNextStage(client, {
-      stageId: packing.id,
-      acceptedQty: updatedPackingAcceptedQty,
-      remainingQty: packingRemainingQty,
-      pendingInputQty: packingPendingInputQty,
-      status: packingStatus,
-      updatedBy: actorId,
-    });
-
-    // Notify packing supervisor when machine releases quantity.
-    sendNotification({
-      userID: USERIDS.packingdepartment,
-      role: "packingsupervisor",
-      division: "all",
-      type: "PRODUCTION_ORDER",
-      title: "NEW QUANTITY RECEIVED FOR PACKING",
-      message: `Production Order ${production.sku_code} received ${machineReleaseQty} quantity for packing.`,
-      reference: production.id,
+    const fgResult = await addPackedProductionTotal(client, {
+      productionId: production.id,
+      actualQty: machineReleaseQty,
+      salesOrderId: Number(production.sales_order_id),
+      sku_code: production.sku_code,
     });
 
     return {
       productionId: production.id,
       soNo: production.so_no,
       cycleID: production.cycle_id,
+
       completedStage: "MACHINE",
+
       releasedThisTime: machineReleaseQty,
       totalReleasedQty: machineNewReleasedQty,
       machineStatus: machineNewStatus,
+
       automaticStages,
-      packingAcceptedQty: updatedPackingAcceptedQty,
-      packingRemainingQty,
-      packingStatus,
-      nextStage: "PACKING",
+
+      actualQtyAtPacking: machineReleaseQty,
+
+      finishedGoods: fgResult,
+
+      nextStage: null,
       firstStageCode,
       isFullyReleased: machineFullyReleased,
     };
   }
 
   // =====================================================
-  // 6. PACKING: MANUAL ACTUAL QTY + WASTAGE
-  // =====================================================
-
-  if (stageCode === "PACKING") {
-    const actualPackedQty = Number(actualQtyAtPacking);
-    const additionalWastageQty = Number(wastageQty || 0);
-
-    if (
-      !Number.isFinite(actualPackedQty) ||
-      actualPackedQty < 0
-    ) {
-      throw createHttpError(
-        400,
-        "Enter a valid actual packed quantity",
-      );
-    }
-
-    if (
-      !Number.isFinite(additionalWastageQty) ||
-      additionalWastageQty < 0
-    ) {
-      throw createHttpError(
-        400,
-        "Enter a valid wastage quantity",
-      );
-    }
-
-    const totalConsumedQty =
-      actualPackedQty + additionalWastageQty;
-
-    if (totalConsumedQty <= 0) {
-      throw createHttpError(
-        400,
-        "Actual packed quantity or wastage must be greater than zero",
-      );
-    }
-
-    const availableForPacking = Math.max(
-      0,
-      previouslyAccepted - alreadyReleased,
-    );
-
-    if (totalConsumedQty > availableForPacking + TOLERANCE) {
-      throw createHttpError(
-        400,
-        `Only ${availableForPacking} quantity is available for packing`,
-      );
-    }
-
-    const newReleasedQty =
-      alreadyReleased + totalConsumedQty;
-
-    const newWastageQty =
-      previousWastage + additionalWastageQty;
-
-    const newRemainingQty = Math.max(
-      0,
-      previouslyAccepted - newReleasedQty,
-    );
-
-    const newPendingInputQty = Math.max(
-      0,
-      inputQty - previouslyAccepted,
-    );
-
-    const isFullyPacked =
-      newRemainingQty <= TOLERANCE &&
-      newPendingInputQty <= TOLERANCE;
-
-    const newStageStatus = isFullyPacked
-      ? "COMPLETED"
-      : newReleasedQty > 0
-        ? "PARTIALLY_RELEASED"
-        : "IN_PROGRESS";
-
-    // Update packing stage counters.
-    // released_qty includes packed quantity + wastage.
-    await updateCurrentStage(client, {
-      stageId: stage.id,
-      releasedQty: newReleasedQty,
-      wastageQty: newWastageQty,
-      acceptedQty: previouslyAccepted,
-      remainingQty: newRemainingQty,
-      pendingInputQty: newPendingInputQty,
-      status: newStageStatus,
-      updatedBy: actorId,
-      actualQtyAtPacking: null,
-    });
-
-    // Keep actual_qty_at_packing cumulative across multiple entries.
-    await client.query(
-      `
-        UPDATE production_stage_runs
-        SET
-          actual_qty_at_packing =
-            COALESCE(actual_qty_at_packing, 0) + $1,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = $2
-      `,
-      [actualPackedQty, stage.id],
-    );
-
-    // Add only actual packed quantity to FG.
-    if (actualPackedQty > 0) {
-      await addPackedProductionTotal(client, {
-        productionId: production.id,
-        actualQty: actualPackedQty,
-        salesOrderId: Number(production.sales_order_id),
-        sku_code: production.sku_code,
-      });
-    }
-
-    // Save only this entry's wastage to sales_items.
-    if (additionalWastageQty > 0) {
-      const wastageUpdateResult =
-        await updateWastageToTheSalesOrder(client, {
-          newWastageQty: additionalWastageQty,
-          production,
-        });
-
-      if (wastageUpdateResult.rowCount === 0) {
-        throw createHttpError(
-          404,
-          "Sales order not found while saving packing wastage",
-        );
-      }
-    }
-
-    return {
-      productionId: production.id,
-      soNo: production.so_no,
-      cycleID: production.cycle_id,
-      completedStage: "PACKING",
-      acceptedQty: previouslyAccepted,
-      packedThisTime: actualPackedQty,
-      wastageThisTime: additionalWastageQty,
-      totalReleasedQty: newReleasedQty,
-      totalWastageQty: newWastageQty,
-      actualQtyAtPacking: actualPackedQty,
-      remainingQty: newRemainingQty,
-      pendingInputQty: newPendingInputQty,
-      stageStatus: newStageStatus,
-      isFullyReleased: isFullyPacked,
-    };
-  }
-
-  // =====================================================
-  // 7. EXISTING FLOW: JOB_WORK / WARPING / FILLING
+  // 6. EXISTING FLOW: JOB_WORK / WARPING / FILLING
   // =====================================================
 
   let transferQty = 0;
@@ -902,13 +715,17 @@ export const completeProductionService = async ({ client, payload, user }) => {
     productionId: production.id,
     soNo: production.so_no,
     cycleID: production.cycle_id,
+
     completedStage: stageCode,
+
     releasedThisTime: transferQty,
     totalReleasedQty: newReleasedQty,
+
     inputQty,
     remainingQty: newRemainingQty,
     pendingInputQty: newPendingInputQty,
     acceptedQty: newAcceptedQty,
+
     stageStatus: newStageStatus,
     nextStage: nextStageCode,
     firstStageCode,
