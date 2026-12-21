@@ -158,6 +158,7 @@ export const getProductBySkuService = async (sku) => {
 // UPDATE PRODUCT
 // =====================================================
 
+
 export const updateProductService = async (data) => {
   const {
     sku,
@@ -170,58 +171,95 @@ export const updateProductService = async (data) => {
     meterPerRoll,
     meterPerKG,
   } = data;
-  const query = `
-    UPDATE product_master
-    SET
-      product_name = COALESCE($2, product_name),
-      division = COALESCE($3, division),
-      size = COALESCE($4, size),
-      color = COALESCE($5, color),
-      rate = COALESCE($6, rate),
-      basic_unit = COALESCE($7, basic_unit),
-      meter_per_roll = COALESCE($8, meter_per_roll),
-      meter_per_kg = COALESCE($9, meter_per_kg),
-      updated_at = CURRENT_TIMESTAMP
+
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    // 1. Update Product Master
+    const productQuery = `
+      UPDATE product_master
+      SET
+        product_name = COALESCE($2, product_name),
+        division = COALESCE($3, division),
+        size = COALESCE($4, size),
+        color = COALESCE($5, color),
+        rate = COALESCE($6, rate),
+        basic_unit = COALESCE($7, basic_unit),
+        meter_per_roll = COALESCE($8, meter_per_roll),
+        meter_per_kg = COALESCE($9, meter_per_kg),
+        updated_at = CURRENT_TIMESTAMP
       WHERE sku_code = $1
-     RETURNING
-      id,
-      sku_code AS sku,
-      product_name AS "productName",
-      division,
-      size,
-      color,
-      rate,
-      basic_unit AS "basicUnit",
-      meter_per_roll AS "meterPerRoll",
-      meter_per_kg AS "meterPerKg",
-      status,
-      created_at AS "createdAt",
-      updated_at AS "updatedAt"
-  `;
+      RETURNING
+        id,
+        sku_code AS sku,
+        product_name AS "productName",
+        division,
+        size,
+        color,
+        rate,
+        basic_unit AS "basicUnit",
+        meter_per_roll AS "meterPerRoll",
+        meter_per_kg AS "meterPerKg",
+        status,
+        created_at AS "createdAt",
+        updated_at AS "updatedAt"
+    `;
 
-  const values = [
-    sku,
-    productName ?? null,
-    division ?? null,
-    size ?? null,
-    color ?? null,
-    rate !== undefined ? Number(rate) : null,
-    basicUnit ?? null,
-    meterPerRoll !== undefined
-      ? Number(meterPerRoll)
-      : null,
-    meterPerKG !== undefined
-      ? Number(meterPerKG)
-      : null,
-  ];
+    const values = [
+      sku,
+      productName ?? null,
+      division ?? null,
+      size ?? null,
+      color ?? null,
+      rate !== undefined ? Number(rate) : null,
+      basicUnit ?? null,
+      meterPerRoll !== undefined ? Number(meterPerRoll) : null,
+      meterPerKG !== undefined ? Number(meterPerKG) : null,
+    ];
 
-  const { rows } = await pool.query(query, values);
+    const { rows } = await client.query(productQuery, values);
 
-  if (!rows.length) {
-    throw new Error(`Product with SKU "${sku}" not found`);
+    if (!rows.length) {
+      throw new Error(`Product with SKU "${sku}" not found`);
+    }
+
+    const updatedProduct = rows[0];
+
+    // 2. Sync matching Finished Goods row
+    const fgQuery = `
+      UPDATE finished_goods
+      SET
+        product_name = $2,
+        division = $3,
+        size = $4,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE sku_code = $1
+      RETURNING id, sku_code, product_name, division, size
+    `;
+
+    const fgValues = [
+      sku,
+      updatedProduct.productName,
+      updatedProduct.division,
+      updatedProduct.size,
+    ];
+
+    const fgResult = await client.query(fgQuery, fgValues);
+
+    await client.query("COMMIT");
+
+    return {
+      ...updatedProduct,
+      finishedGoodsUpdated: fgResult.rowCount,
+    };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
   }
-
-  return rows[0];
 };
 
 // =====================================================
