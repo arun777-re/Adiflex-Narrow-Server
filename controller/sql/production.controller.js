@@ -107,7 +107,7 @@ export const getAllProduction = async (req, res) => {
       WHEN UPPER(TRIM(pm.status)) = 'IN_PROGRESS' THEN 1
       ELSE 2
       END,
-      pm.created_at DESC, pm.id DESC limit 300;
+      pm.created_at DESC, pm.id DESC;
     `;
 
     // Always pass one parameter, including for "all".
