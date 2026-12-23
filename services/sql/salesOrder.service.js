@@ -245,6 +245,14 @@ filtered_items AS (
     pageSize, // $8
     offset, // $9
   ]);
+  console.log("PAGINATION DEBUG:", {
+  currentPage,
+  pageSize,
+  offset,
+  returnedRows: dataResult.rows.length,
+  firstSO: dataResult.rows[0]?.so_no,
+  lastSO: dataResult.rows.at(-1)?.so_no,
+});
   return {
     rows: dataResult.rows,
     pagination: {
