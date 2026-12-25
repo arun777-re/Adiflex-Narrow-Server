@@ -144,7 +144,10 @@ ORDER BY created_at DESC
 
 export const deleteTask = async (req, res) => {
   try {
-    const { task_id } = req.params;
+    const { taskId } = req.params;
+const task_id = taskId;
+    console.log("task id",task_id)
+
     if (!task_id) {
       return sendResponse({
         res,
@@ -1126,3 +1129,4 @@ export const getAllEmployeesPerformance = async (req, res) => {
     });
   }
 };
+

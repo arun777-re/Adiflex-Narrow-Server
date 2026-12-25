@@ -785,7 +785,7 @@ export const updateSalesOrderService = async ({
     client.release();
   }
 };
-
+ 
 /**
  * Create Sales Order
  *
