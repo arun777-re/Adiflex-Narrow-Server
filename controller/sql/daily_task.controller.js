@@ -119,12 +119,23 @@ export const createTask = async (req, res) => {
 
 export const getAllTasks = async (req, res) => {
   try {
-    const query = `
-SELECT * FROM daily_tasks
-ORDER BY created_at DESC
-`;
+    const { taskType } = req.query;
+    console.log("tasktype",taskType)
+    if(!taskType || !DAILY_TASKS_TYPES.includes(taskType)){
+      return sendResponse({
+        res,
+        statusCode:400,
+        message:"Valid taskType is required"
+      })
+    }
 
-    const result = await pool.query(query);
+    const query = `
+     SELECT * FROM daily_tasks
+     WHERE task_type = $1
+     AND is_active = TRUE
+     ORDER BY created_at DESC`;
+
+    const result = await pool.query(query,[taskType]);
 
     return sendResponse({
       res,
@@ -145,8 +156,8 @@ ORDER BY created_at DESC
 export const deleteTask = async (req, res) => {
   try {
     const { taskId } = req.params;
-const task_id = taskId;
-    console.log("task id",task_id)
+    const task_id = taskId;
+    console.log("task id", task_id);
 
     if (!task_id) {
       return sendResponse({
@@ -196,7 +207,7 @@ export const updateTask = async (req, res) => {
 
     const existingResult = await pool.query(
       `SELECT * FROM daily_tasks WHERE id = $1`,
-      [taskId]
+      [taskId],
     );
 
     if (!existingResult.rowCount) {
@@ -210,20 +221,24 @@ export const updateTask = async (req, res) => {
     const existing = existingResult.rows[0];
     const body = req.body;
 
-    const finalTaskType = String(
-      body.task_type ?? existing.task_type
-    ).trim().toLowerCase();
+    const finalTaskType = String(body.task_type ?? existing.task_type)
+      .trim()
+      .toLowerCase();
 
     const finalScheduleType = String(
-      body.schedule_type ?? existing.schedule_type ?? "DAILY"
-    ).trim().toUpperCase();
+      body.schedule_type ?? existing.schedule_type ?? "DAILY",
+    )
+      .trim()
+      .toUpperCase();
 
-    const finalDays = (
-      body.schedule_days ?? existing.schedule_days ?? []
-    ).map(Number);
+    const finalDays = (body.schedule_days ?? existing.schedule_days ?? []).map(
+      Number,
+    );
 
     const finalDates = (
-      body.schedule_dates ?? existing.schedule_dates ?? []
+      body.schedule_dates ??
+      existing.schedule_dates ??
+      []
     ).map(Number);
 
     if (!DAILY_TASKS_TYPES.includes(finalTaskType)) {
@@ -257,9 +272,7 @@ export const updateTask = async (req, res) => {
       if (
         finalScheduleType === "WEEKLY" &&
         (!finalDays.length ||
-          finalDays.some(
-            (day) => !Number.isInteger(day) || day < 1 || day > 7
-          ))
+          finalDays.some((day) => !Number.isInteger(day) || day < 1 || day > 7))
       ) {
         return sendResponse({
           res,
@@ -272,7 +285,7 @@ export const updateTask = async (req, res) => {
         finalScheduleType === "MONTHLY" &&
         (!finalDates.length ||
           finalDates.some(
-            (date) => !Number.isInteger(date) || date < 1 || date > 31
+            (date) => !Number.isInteger(date) || date < 1 || date > 31,
           ))
       ) {
         return sendResponse({
@@ -325,7 +338,7 @@ export const updateTask = async (req, res) => {
           ? [...new Set(finalDates)]
           : [],
         taskId,
-      ]
+      ],
     );
 
     return sendResponse({
@@ -429,7 +442,6 @@ export const getTasksByUserId = async (req, res) => {
   }
 };
 
-
 export const completeDailyTask = async (req, res) => {
   const client = await pool.connect();
   let transactionStarted = false;
@@ -476,7 +488,7 @@ export const completeDailyTask = async (req, res) => {
         AND user_id = $2
       FOR UPDATE
       `,
-      [taskId, userID]
+      [taskId, userID],
     );
 
     if (checkResult.rowCount === 0) {
@@ -550,19 +562,13 @@ export const completeDailyTask = async (req, res) => {
 
     // 6. Validate daily task schedule
     if (taskType === "daily_task") {
-      const scheduleType = String(
-        taskData.schedule_type || "DAILY"
-      )
+      const scheduleType = String(taskData.schedule_type || "DAILY")
         .trim()
         .toUpperCase();
 
-      const scheduleDays = (
-        taskData.schedule_days || []
-      ).map(Number);
+      const scheduleDays = (taskData.schedule_days || []).map(Number);
 
-      const scheduleDates = (
-        taskData.schedule_dates || []
-      ).map(Number);
+      const scheduleDates = (taskData.schedule_dates || []).map(Number);
 
       if (!["DAILY", "WEEKLY", "MONTHLY"].includes(scheduleType)) {
         await client.query("ROLLBACK");
@@ -635,7 +641,7 @@ export const completeDailyTask = async (req, res) => {
           scheduleType,
           scheduleDays,
           scheduleDates,
-        ]
+        ],
       );
 
       if (!scheduleResult.rows[0].is_scheduled) {
@@ -659,7 +665,7 @@ export const completeDailyTask = async (req, res) => {
         ($1, $2, $3, NOW())
       RETURNING *
       `,
-      [taskId, taskType, taskDate]
+      [taskId, taskType, taskDate],
     );
 
     // 8. Deactivate completed delegation task
@@ -672,7 +678,7 @@ export const completeDailyTask = async (req, res) => {
           updated_at = NOW()
         WHERE id = $1
         `,
-        [taskId]
+        [taskId],
       );
     }
 
@@ -686,7 +692,6 @@ export const completeDailyTask = async (req, res) => {
       message: "Task completed successfully",
       data: result.rows[0],
     });
-
   } catch (err) {
     if (transactionStarted) {
       await client.query("ROLLBACK").catch(() => {});
@@ -707,13 +712,10 @@ export const completeDailyTask = async (req, res) => {
       statusCode: 500,
       message: err.message || "Internal server error",
     });
-
   } finally {
     client.release();
   }
 };
-
-
 
 export const getPerformanceOfEmployee = async (req, res) => {
   try {
@@ -955,7 +957,7 @@ export const getPerformanceOfEmployee = async (req, res) => {
     const assigned = performanceLogs.length;
 
     const completed = performanceLogs.filter(
-      (task) => task.status === "COMPLETED"
+      (task) => task.status === "COMPLETED",
     ).length;
 
     const pending = assigned - completed;
@@ -967,16 +969,14 @@ export const getPerformanceOfEmployee = async (req, res) => {
     const overdueTasks = performanceLogs.filter(
       (task) =>
         task.status === "NOT_COMPLETED" &&
-        String(task.taskDate).slice(0, 10) < todayIndia
+        String(task.taskDate).slice(0, 10) < todayIndia,
     );
 
     const completionPercentage =
-      assigned > 0
-        ? Number(((completed / assigned) * 100).toFixed(2))
-        : 0;
+      assigned > 0 ? Number(((completed / assigned) * 100).toFixed(2)) : 0;
 
     const pendingTasks = performanceLogs.filter(
-      (task) => task.status === "NOT_COMPLETED"
+      (task) => task.status === "NOT_COMPLETED",
     );
 
     // 5. FINAL RESPONSE
@@ -1004,7 +1004,6 @@ export const getPerformanceOfEmployee = async (req, res) => {
         logs: performanceLogs,
       },
     });
-
   } catch (error) {
     console.error("Get employee performance error:", error);
 
@@ -1017,7 +1016,6 @@ export const getPerformanceOfEmployee = async (req, res) => {
     });
   }
 };
-
 
 export const getAllActiveDelegationTask = async (req, res) => {
   try {
@@ -1129,4 +1127,3 @@ export const getAllEmployeesPerformance = async (req, res) => {
     });
   }
 };
-
