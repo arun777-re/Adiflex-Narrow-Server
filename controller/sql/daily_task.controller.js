@@ -415,6 +415,7 @@ export const getTasksByUserId = async (req, res) => {
     // check whether data is available in cache
     const cacheKey = `employee-daily-tasks:${userID}`;
     const cachedData = getFromCache(cacheKey);
+    if(cachedData !== null) console.log("data coming from console")
     if (cachedData !== null) {
       return sendResponse({
         res,
