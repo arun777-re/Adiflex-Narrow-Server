@@ -1,5 +1,5 @@
 import pool from "../../config/postgresDB.js";
-import { generateSKU, generateSKUCode } from "../productSheet.js";
+import { generateSKUCode } from "../productSheet.js";
 
 // =====================================================
 // CREATE PRODUCT

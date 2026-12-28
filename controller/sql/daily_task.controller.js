@@ -5,6 +5,11 @@ import {
   createTaskService,
   getAllEmployeesPerformanceService,
 } from "../../services/sql/daily_task.service.js";
+import {
+  getFromCache,
+  setCache,
+  clearCache,
+} from "../../services/product.cache.service.js";
 
 export const createTask = async (req, res) => {
   try {
@@ -19,6 +24,7 @@ export const createTask = async (req, res) => {
       schedule_dates = [],
     } = req.body;
     console.log("Received request body:", req.body); // Debugging line
+
     const normalizedTaskType = String(task_type || "")
       .trim()
       .toLowerCase();
@@ -44,13 +50,16 @@ export const createTask = async (req, res) => {
       });
     }
 
-    if (task_type === DAILY_TASKS_TYPES[1] && !due_date) {
+    if (normalizedTaskType === DAILY_TASKS_TYPES[1] && !due_date) {
       return sendResponse({
         res,
         statusCode: 400,
         message: "Due date is required for delegation tasks",
       });
     }
+    // cache key for all tasks
+    const cacheKey = `daily-tasks:${normalizedTaskType}`;
+    const employeeCacheKey = `employee-daily-tasks:${user_id}`;
 
     const days = [...new Set((schedule_days || []).map(Number))];
     const dates = [...new Set((schedule_dates || []).map(Number))];
@@ -100,7 +109,8 @@ export const createTask = async (req, res) => {
       schedule_days: normalizedTaskType === "daily_task" ? days : [],
       schedule_dates: normalizedTaskType === "daily_task" ? dates : [],
     });
-
+    clearCache(cacheKey);
+    clearCache(employeeCacheKey);
     return sendResponse({
       res,
       statusCode: 201,
@@ -120,14 +130,27 @@ export const createTask = async (req, res) => {
 export const getAllTasks = async (req, res) => {
   try {
     const { taskType } = req.query;
-    console.log("tasktype",taskType)
-    if(!taskType || !DAILY_TASKS_TYPES.includes(taskType)){
+    console.log("tasktype", taskType);
+    if (!taskType || !DAILY_TASKS_TYPES.includes(taskType)) {
       return sendResponse({
         res,
-        statusCode:400,
-        message:"Valid taskType is required"
-      })
+        statusCode: 400,
+        message: "Valid taskType is required",
+      });
     }
+
+    // separate cache key for each task type
+    const cacheKey = `daily-tasks:${taskType}`;
+    const cachedData = getFromCache(cacheKey);
+    if (cachedData !== null) {
+      return sendResponse({
+        res,
+        statusCode: 200,
+        message: "Tasks fetched successfully",
+        data: cachedData,
+      });
+    }
+    console.log("Daily Tasks Cache MISS:", cacheKey);
 
     const query = `
      SELECT * FROM daily_tasks
@@ -135,7 +158,10 @@ export const getAllTasks = async (req, res) => {
      AND is_active = TRUE
      ORDER BY created_at DESC`;
 
-    const result = await pool.query(query,[taskType]);
+    const result = await pool.query(query, [taskType]);
+
+    // store in cache for 12 hour
+    setCache(cacheKey, result.rows, 12 * 60 * 1000);
 
     return sendResponse({
       res,
@@ -176,7 +202,14 @@ export const deleteTask = async (req, res) => {
         message: "Task not found",
       });
     }
+    const deletedTask = result.rows[0];
+    const tasktype = deletedTask.task_type;
 
+    const cacheKey = `daily-tasks:${tasktype}`;
+    const employeeCacheKey = `employee-daily-tasks:${deletedTask.user_id}`;
+
+    clearCache(cacheKey);
+    clearCache(employeeCacheKey);
     return sendResponse({
       res,
       statusCode: 200,
@@ -341,6 +374,15 @@ export const updateTask = async (req, res) => {
       ],
     );
 
+    const updatedTask = result.rows[0];
+
+    // Admin cache clear
+    clearCache(`daily-tasks:${existing.task_type}`);
+    clearCache(`daily-tasks:${updatedTask.task_type}`);
+
+    // Employee cache clear
+    clearCache(`employee-daily-tasks:${existing.user_id}`);
+    clearCache(`employee-daily-tasks:${updatedTask.user_id}`);
     return sendResponse({
       res,
       statusCode: 200,
@@ -367,6 +409,18 @@ export const getTasksByUserId = async (req, res) => {
         res,
         statusCode: 400,
         message: "User ID is required",
+      });
+    }
+
+    // check whether data is available in cache
+    const cacheKey = `employee-daily-tasks:${userID}`;
+    const cachedData = getFromCache(cacheKey);
+    if (cachedData !== null) {
+      return sendResponse({
+        res,
+        statusCode: 200,
+        message: "Data coming from cache",
+        data: cachedData,
       });
     }
 
@@ -424,7 +478,8 @@ export const getTasksByUserId = async (req, res) => {
     `;
 
     const result = await pool.query(query, [userID]);
-
+    // set cache for 5 hour
+    setCache(cacheKey, result.rows, 5 * 60 * 60 * 1000);
     return sendResponse({
       res,
       statusCode: 200,

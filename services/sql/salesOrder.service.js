@@ -246,13 +246,13 @@ filtered_items AS (
     offset, // $9
   ]);
   console.log("PAGINATION DEBUG:", {
-  currentPage,
-  pageSize,
-  offset,
-  returnedRows: dataResult.rows.length,
-  firstSO: dataResult.rows[0]?.so_no,
-  lastSO: dataResult.rows.at(-1)?.so_no,
-});
+    currentPage,
+    pageSize,
+    offset,
+    returnedRows: dataResult.rows.length,
+    firstSO: dataResult.rows[0]?.so_no,
+    lastSO: dataResult.rows.at(-1)?.so_no,
+  });
   return {
     rows: dataResult.rows,
     pagination: {
@@ -467,11 +467,7 @@ export const updateSalesOrderService = async ({
         [orderId, oldSku, itemId],
       );
 
-      if (duplicateItemResult.rows.length > 0) {
-        throw new Error(
-          "SKU change cannot be mapped safely because another Sales Item has the same old SKU in this Sales Order.",
-        );
-      }
+      const hasDuplicateOldSku = duplicateItemResult.rows.length > 0;
 
       // 7B. Check dispatch from Sales Item
       const dispatchedQty = Number(item.dispatched_qty || 0);
@@ -496,7 +492,11 @@ export const updateSalesOrderService = async ({
       );
 
       const productionIds = productionResult.rows.map((row) => row.id);
-
+      if (hasDuplicateOldSku && productionResult.rows.length > 0) {
+        throw new Error(
+          "Duplicate SKU Sales Items have existing production cycles. Production mapping must be linked to the exact Sales Item before changing SKU.",
+        );
+      }
       if (productionIds.length > 0) {
         // Check whether any production has actually started
         const stageResult = await client.query(
@@ -785,7 +785,7 @@ export const updateSalesOrderService = async ({
     client.release();
   }
 };
- 
+
 /**
  * Create Sales Order
  *
