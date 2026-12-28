@@ -489,13 +489,22 @@ export const updateSalesOrderService = async ({
           ORDER BY id
           FOR UPDATE
         `,
-        [orderId, oldSku,Number(item.production_qty || 0)],
+        [orderId, oldSku, Number(item.production_qty || 0)],
       );
 
       const productionIds = productionResult.rows.map((row) => row.id);
-      if (hasDuplicateOldSku && productionResult.rows.length > 0) {
+      if (productionResult.rows.length > 1) {
         throw new Error(
-          "Duplicate SKU Sales Items have existing production cycles. Production mapping must be linked to the exact Sales Item before changing SKU.",
+          "Multiple production cycles found for this Sales Item. Cannot safely change SKU.",
+        );
+      }
+
+      if (
+        Number(item.production_qty || 0) > 0 &&
+        productionResult.rows.length === 0
+      ) {
+        throw new Error(
+          "Matching production cycle not found for this Sales Item.",
         );
       }
       if (productionIds.length > 0) {
