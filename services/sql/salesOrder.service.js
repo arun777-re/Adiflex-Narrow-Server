@@ -485,10 +485,11 @@ export const updateSalesOrderService = async ({
           FROM production_master
           WHERE sales_order_id = $1
             AND UPPER(TRIM(sku_code)) = $2
+            AND production_target_qty = $3
           ORDER BY id
           FOR UPDATE
         `,
-        [orderId, oldSku],
+        [orderId, oldSku,Number(item.production_qty || 0)],
       );
 
       const productionIds = productionResult.rows.map((row) => row.id);
