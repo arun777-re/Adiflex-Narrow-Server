@@ -14,7 +14,12 @@ import { insertProductionProcess } from "./production.service.js";
 import {
   reserveFinishedGoodsStock,
   releaseFinishedGoodsReservation,
+  assertSalesItemProductionNotStarted,
+  cancelUnstartedSalesItemProduction,
+  getSalesItemOutstandingReservedQty,
+  reconcileSingleSalesItemFgReservation
 } from "./fg.service.js";
+import { PRODUCTION_STAGES } from "../../constants/production.constant.js";
 
 export const getSalesOrdersService = async ({
   startDate = null,
@@ -288,16 +293,20 @@ export const updateSalesOrderService = async ({
   rateAdjustedBy,
 }) => {
   const client = await pool.connect();
+
   try {
     await client.query("BEGIN");
 
-    // 1. Find and lock Sales Order
+    // --------------------------------------------------
+    // 1. LOCK SALES ORDER
+    // --------------------------------------------------
+
     const orderResult = await client.query(
       `
-        SELECT id, order_type
-        FROM sales_orders
-        WHERE so_no = $1
-        FOR UPDATE
+      SELECT *
+      FROM sales_orders
+      WHERE so_no = $1
+      FOR UPDATE
       `,
       [soNo],
     );
@@ -312,14 +321,17 @@ export const updateSalesOrderService = async ({
     const orderId = order.id;
     const orderType = String(order.order_type || "").toUpperCase();
 
-    // 2. Find Sales Item using sales_items_id
+    // --------------------------------------------------
+    // 2. LOCK SALES ITEM
+    // --------------------------------------------------
+
     const itemResult = await client.query(
       `
-        SELECT *
-        FROM sales_items
-        WHERE sales_order_id = $1
-          AND id = $2
-        FOR UPDATE
+      SELECT *
+      FROM sales_items
+      WHERE sales_order_id = $1
+        AND id = $2
+      FOR UPDATE
       `,
       [orderId, sales_items_id],
     );
@@ -335,9 +347,14 @@ export const updateSalesOrderService = async ({
     const item = itemResult.rows[0];
     const itemId = item.id;
 
+    // --------------------------------------------------
+    // 3. SKU VALIDATION
+    // --------------------------------------------------
+
     const oldSku = String(item.sku_code || "")
       .trim()
       .toUpperCase();
+
     const newSku = String(skucode || oldSku)
       .trim()
       .toUpperCase();
@@ -348,7 +365,10 @@ export const updateSalesOrderService = async ({
 
     const isSkuChanged = oldSku !== newSku;
 
-    // 3. Calculate quantity and rate
+    // --------------------------------------------------
+    // 4. QUANTITY AND RATE VALIDATION
+    // --------------------------------------------------
+
     const selectedUnit = String(unit ?? item.item_unit)
       .trim()
       .toUpperCase();
@@ -360,6 +380,7 @@ export const updateSalesOrderService = async ({
     }
 
     const currentRate = Number(rate ?? item.item_rate ?? 0);
+
     const currentAdjustment = Number(
       rateadjustment ?? item.rate_adjustment ?? 0,
     );
@@ -374,22 +395,25 @@ export const updateSalesOrderService = async ({
       throw new Error("Final rate cannot be negative.");
     }
 
-    // 4. Get selected SKU product master
+    // --------------------------------------------------
+    // 5. LOCK AND VALIDATE PRODUCT
+    // --------------------------------------------------
+
     const productResult = await client.query(
       `
-        SELECT
-          id,
-          sku_code,
-          product_name,
-          division,
-          basic_unit,
-          meter_per_roll,
-          meter_per_kg,
-          status
-        FROM product_master
-        WHERE UPPER(TRIM(sku_code)) = $1
-        LIMIT 1
-        FOR UPDATE
+      SELECT
+        id,
+        sku_code,
+        product_name,
+        division,
+        basic_unit,
+        meter_per_roll,
+        meter_per_kg,
+        status
+      FROM product_master
+      WHERE UPPER(TRIM(sku_code)) = $1
+      LIMIT 1
+      FOR UPDATE
       `,
       [newSku],
     );
@@ -410,7 +434,6 @@ export const updateSalesOrderService = async ({
       throw new Error(`Product SKU ${newSku} is not active.`);
     }
 
-    // 5. Validate division on SKU change
     if (
       isSkuChanged &&
       String(item.division || "")
@@ -423,262 +446,377 @@ export const updateSalesOrderService = async ({
       throw new Error("SKU change is not allowed across different divisions.");
     }
 
-    // 6. Convert quantity into meter
+    // --------------------------------------------------
+    // 6. CONVERT QUANTITY INTO METERS
+    // --------------------------------------------------
+
     let quantityInMeter = quantity;
 
     if (selectedUnit === "ROLL" || selectedUnit === "KG") {
-      const conversionFactor =
+      const factor =
         selectedUnit === "ROLL"
           ? Number(product.meter_per_roll || 0)
           : Number(product.meter_per_kg || 0);
 
-      if (conversionFactor <= 0) {
+      if (factor <= 0) {
         throw new Error(
           `Invalid ${selectedUnit} to meter conversion for ${newSku}.`,
         );
       }
 
-      quantityInMeter = quantity * conversionFactor;
+      quantityInMeter = quantity * factor;
     } else if (selectedUnit !== "METER") {
       throw new Error(`Invalid unit: ${selectedUnit}`);
     }
 
     const calculatedAmount = quantityInMeter * calculatedFinalRate;
 
-    let availableStock = Number(item.opening_fg_qty || 0);
-    let productionQty = Number(item.production_qty || 0);
+    const oldQuantityInMeter = Number(item.item_qty_meter || 0);
 
-    // =====================================================
-    // 7. SKU CHANGE WORKFLOW
-    // =====================================================
+    const isQuantityChanged =
+      Math.abs(quantityInMeter - oldQuantityInMeter) > 0.001;
 
-    if (isSkuChanged) {
-      // 7A. Check other sales items with same old SKU.
-      // production_master currently does not have sales_item_id,
-      // so multiple matching items would make cycle mapping ambiguous.
-      const duplicateItemResult = await client.query(
+    // --------------------------------------------------
+    // 7. LOCK DISPATCH RECORDS AND GET DISPATCHED QTY
+    // --------------------------------------------------
+
+    const reservationDispatchResult = await client.query(
+      `
+      SELECT
+        id,
+        dispatched_qty_meter
+      FROM fg_stock_reservations
+      WHERE sales_item_id = $1
+      ORDER BY id
+      FOR UPDATE
+      `,
+      [itemId],
+    );
+
+    const challanDispatchResult = await client.query(
+      `
+      SELECT
+        id,
+        dispatched_qty_meter
+      FROM delivery_challan_items
+      WHERE sales_item_id = $1
+      ORDER BY id
+      FOR UPDATE
+      `,
+      [itemId],
+    );
+
+    const reservationDispatched = reservationDispatchResult.rows.reduce(
+      (sum, row) => sum + Number(row.dispatched_qty_meter || 0),
+      0,
+    );
+
+    const challanDispatched = challanDispatchResult.rows.reduce(
+      (sum, row) => sum + Number(row.dispatched_qty_meter || 0),
+      0,
+    );
+
+    // MAX prevents counting the same dispatch multiple times
+    // when it is recorded in multiple related tables.
+    const dispatchedQty = Math.max(
+      Number(item.dispatched_qty || 0),
+      reservationDispatched,
+      challanDispatched,
+    );
+
+    // Hard validation: new SO quantity cannot be below dispatched.
+    if (quantityInMeter + 0.001 < dispatchedQty) {
+      throw new Error(
+        `SO quantity cannot be less than already dispatched quantity (${dispatchedQty} meters).`,
+      );
+    }
+
+    const remainingDemand = Math.max(quantityInMeter - dispatchedQty, 0);
+
+    // --------------------------------------------------
+    // 8. PRODUCTION START BARRIER
+    // --------------------------------------------------
+
+    let productionCheck = {
+      productionRows: [],
+      productionIds: [],
+    };
+
+    if (isSkuChanged || isQuantityChanged) {
+      productionCheck = await assertSalesItemProductionNotStarted({
+        client,
+        salesItemId: itemId,
+        salesOrderId: orderId,
+        skuCode: oldSku,
+      });
+    }
+
+    const productionIds = productionCheck.productionIds;
+
+    // --------------------------------------------------
+    // 9. SKU CHANGE DISPATCH BARRIER
+    // --------------------------------------------------
+
+    if (isSkuChanged && dispatchedQty > 0.001) {
+      throw new Error(
+        "SKU change is not allowed because dispatch has already happened.",
+      );
+    }
+    // --------------------------------------------------
+    // 10. RESERVATION AND PRODUCTION CALCULATION
+    // --------------------------------------------------
+
+    let availableStock = 0;
+    let productionQty = 0;
+
+    if (orderType === "CUSTOMER") {
+      // ----------------------------------------------
+      // 10A. GET EXACTLY ONE FG RECORD
+      // ----------------------------------------------
+
+      const fgResult = await client.query(
         `
-          SELECT id
-          FROM sales_items
-          WHERE sales_order_id = $1
-            AND UPPER(TRIM(sku_code)) = $2
-            AND id <> $3
-        `,
-        [orderId, oldSku, itemId],
+    SELECT
+      id,
+      sku_code,
+      product_name,
+      division,
+      available_qty_meter,
+      reserved_qty_meter,
+      dispatched_qty_meter
+    FROM finished_goods
+    WHERE UPPER(TRIM(sku_code)) = $1
+      AND LOWER(TRIM(division)) = LOWER(TRIM($2))
+    FOR UPDATE
+    `,
+        [newSku, product.division],
       );
 
-      const hasDuplicateOldSku = duplicateItemResult.rows.length > 0;
-
-      // 7B. Check dispatch from Sales Item
-      const dispatchedQty = Number(item.dispatched_qty || 0);
-
-      if (dispatchedQty > 0) {
+      if (fgResult.rows.length !== 1) {
         throw new Error(
-          "SKU change is not allowed because dispatch has already happened.",
+          `Expected exactly one Finished Goods record for SKU ${newSku}, found ${fgResult.rows.length}.`,
         );
       }
 
-      // 7C. Lock old SKU production cycles
-      const productionResult = await client.query(
-        `
-          SELECT *
-          FROM production_master
-          WHERE sales_order_id = $1
-            AND UPPER(TRIM(sku_code)) = $2
-            AND production_target_qty = $3
-          ORDER BY id
-          FOR UPDATE
-        `,
-        [orderId, oldSku, Number(item.production_qty || 0)],
-      );
+      const fgStock = fgResult.rows[0];
 
-      const productionIds = productionResult.rows.map((row) => row.id);
-      if (productionResult.rows.length > 1) {
-        throw new Error(
-          "Multiple production cycles found for this Sales Item. Cannot safely change SKU.",
-        );
-      }
+      // ----------------------------------------------
+      // 10B. SKU CHANGE
+      // Release old SKU reservation completely.
+      // Then create exactly one reservation for new SKU.
+      // ----------------------------------------------
 
-      if (
-        Number(item.production_qty || 0) > 0 &&
-        productionResult.rows.length === 0
-      ) {
-        throw new Error(
-          "Matching production cycle not found for this Sales Item.",
-        );
-      }
-      if (productionIds.length > 0) {
-        // Check whether any production has actually started
-        const stageResult = await client.query(
-          `
-            SELECT
-              COUNT(*) FILTER (
-                WHERE
-                  started_at IS NOT NULL
-                  OR COALESCE(processed_qty, 0) > 0
-                  OR COALESCE(accepted_qty, 0) > 0
-                  OR COALESCE(released_qty, 0) > 0
-              ) AS started_count
-            FROM production_stage_runs
-            WHERE production_process_id = ANY($1::BIGINT[])
-          `,
-          [productionIds],
-        );
-
-        const startedStageCount = Number(
-          stageResult.rows[0]?.started_count || 0,
-        );
-
-        const startedCycle = productionResult.rows.some(
-          (cycle) =>
-            Number(cycle.actual_cycle_production_qty || 0) > 0 ||
-            Number(cycle.total_production_qty || 0) > 0 ||
-            ["IN_PROGRESS", "COMPLETED"].includes(
-              String(cycle.status || "")
-                .trim()
-                .toUpperCase(),
-            ),
-        );
-
-        if (startedStageCount > 0 || startedCycle) {
-          throw new Error(
-            "SKU change is not allowed because production has already started.",
-          );
-        }
-
-        // Without sales_item_id in production_master, safely update
-        // only one pending cycle. Multiple cycles need explicit mapping.
-        if (productionResult.rows.length > 1) {
-          throw new Error(
-            "Multiple pending production cycles found for this SKU. Cannot safely remap them without sales_item_id mapping.",
-          );
-        }
-      }
-
-      // 7D. Check dispatch recorded in reservation rows too
-      const reservationDispatchResult = await client.query(
-        `
-          SELECT COALESCE(SUM(dispatched_qty_meter), 0) AS dispatched_qty
-          FROM fg_stock_reservations
-          WHERE sales_item_id = $1
-        `,
-        [itemId],
-      );
-
-      if (Number(reservationDispatchResult.rows[0]?.dispatched_qty || 0) > 0) {
-        throw new Error(
-          "SKU change is not allowed because reservation dispatch has already happened.",
-        );
-      }
-
-      // 7E. Release old SKU reservation for CUSTOMER orders
-      if (orderType === "CUSTOMER") {
+      if (isSkuChanged) {
         await releaseFinishedGoodsReservation({
           client,
           salesItemId: itemId,
         });
+
+        if (remainingDemand > 0.001) {
+          const reservation = await reserveFinishedGoodsStock({
+            client,
+            salesItemId: itemId,
+            finishedGoodsId: fgStock.id,
+            quantity: remainingDemand,
+            skuCode: newSku,
+          });
+
+          availableStock = reservation.reservedQty;
+          productionQty = reservation.waitingQty;
+        }
       }
 
-      // 7F. Calculate new SKU stock and reserve using existing helper
-      if (orderType === "CUSTOMER") {
-        const fgResult = await client.query(
-          `
-            SELECT
-              id,
-              sku_code,
-              product_name,
-              division,
-              available_qty_meter,
-              reserved_qty_meter,
-              dispatched_qty_meter
-            FROM finished_goods
-            WHERE UPPER(TRIM(sku_code)) = $1
-              AND LOWER(division) = LOWER($2)
-            FOR UPDATE
-          `,
-          [newSku, product.division],
-        );
-
-        if (!fgResult.rows.length) {
-          throw new Error(
-            `Finished Goods stock not found for new SKU ${newSku}.`,
-          );
-        }
-
-        const fgStock = fgResult.rows[0];
-
-        availableStock = Math.max(Number(fgStock.available_qty_meter || 0), 0);
-
-        // Existing helper allocates available stock and creates
-        // WAITING_FOR_STOCK for the remaining requested quantity.
-        await reserveFinishedGoodsStock({
+      // ----------------------------------------------
+      // 10C. SAME SKU: RECONCILE EXISTING RESERVATION
+      // ----------------------------------------------
+      else if (isQuantityChanged) {
+        const reservation = await reconcileSingleSalesItemFgReservation({
           client,
           salesItemId: itemId,
           finishedGoodsId: fgStock.id,
-          quantity: quantityInMeter,
+          requestedQty: quantityInMeter,
+          remainingDemand,
           skuCode: newSku,
         });
 
-        productionQty = Math.max(quantityInMeter - availableStock, 0);
-      } else {
-        // INTERNAL order: no FG reservation
-        availableStock = 0;
-        productionQty = quantityInMeter;
+        availableStock = reservation.reservedQty;
+        productionQty = reservation.productionQty;
       }
 
-      // 7G. Update pending production cycle SKU and product name
-      if (productionResult.rows.length === 1) {
-        await client.query(
+      // ----------------------------------------------
+      // 10D. NO SKU / QUANTITY CHANGE
+      // Preserve existing reservation and production.
+      // ----------------------------------------------
+      else {
+        availableStock = await getSalesItemOutstandingReservedQty(
+          client,
+          itemId,
+        );
+
+        productionQty = Math.max(remainingDemand - availableStock, 0);
+      }
+    } else if (orderType === "INTERNAL") {
+      // INTERNAL orders do not reserve FG stock.
+      availableStock = 0;
+      productionQty = remainingDemand;
+    } else {
+      throw new Error(`Unsupported Sales Order type: ${orderType}`);
+    }
+    // --------------------------------------------------
+    // 11. REBUILD PRODUCTION ASSIGNMENT
+    // --------------------------------------------------
+
+    if (isSkuChanged || isQuantityChanged) {
+      // Old cycles are unstarted due to the barrier.
+      // Preserve their history by cancelling them.
+      await cancelUnstartedSalesItemProduction(client, productionIds);
+
+      if (productionQty > 0.001) {
+        // ----------------------------------------------
+        // 11A. GET HIGHEST HISTORICAL CYCLE NUMBER
+        // ----------------------------------------------
+
+        const cycleHistoryResult = await client.query(
           `
-      UPDATE production_master
-      SET
-        sku_code = $1,
-        product_name = $2,
-        production_target_qty = $3,
-        cycle_remaining_production_qty = $3,
-        so_qty = $4,
-        available_in_stock = $5,
-        customer = $7,
-        updated_at = NOW()
-      WHERE id = $6
-    `,
+          SELECT cycle_id
+          FROM production_master
+          WHERE sales_order_id = $1
+            AND UPPER(TRIM(sku_code)) = $2
+          ORDER BY id
+          `,
+          [orderId, newSku],
+        );
+
+        let highestCycleNumber = 0;
+        let latestCycleId = null;
+
+        for (const row of cycleHistoryResult.rows) {
+          const match = String(row.cycle_id || "").match(/-C(\d+)$/);
+
+          if (!match) continue;
+
+          const cycleNumber = Number(match[1]);
+
+          if (cycleNumber > highestCycleNumber) {
+            highestCycleNumber = cycleNumber;
+            latestCycleId = row.cycle_id;
+          }
+        }
+
+        const nextCycleId = generateNextCycleId({
+          soNo,
+          skucode: newSku,
+          currentCycleId: latestCycleId,
+        });
+
+        // ----------------------------------------------
+        // 11B. INSERT NEW PRODUCTION CYCLE
+        // ----------------------------------------------
+
+        const insertProductionResult = await client.query(
+          `
+          INSERT INTO production_master (
+            sales_order_id,
+            sales_item_id,
+            so_no,
+            cycle_id,
+            sku_code,
+            product_name,
+            production_target_qty,
+            division,
+            status,
+            commited_date,
+            customer,
+            order_type,
+            total_production_qty,
+            cycle_remaining_production_qty,
+            so_qty,
+            available_in_stock,
+            actual_cycle_production_qty,
+            first_time_production_qty
+          )
+          VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8,
+            'PENDING', $9, $10, $11,
+            0, $7, $12, $13, 0, $7
+          )
+          RETURNING id
+          `,
           [
+            orderId,
+            itemId,
+            soNo,
+            nextCycleId,
             newSku,
             product.product_name,
             productionQty,
+            product.division,
+            order.commited_date ?? null,
+            customer ?? order.customer ?? item.customer ?? null,
+            orderType,
             quantityInMeter,
             availableStock,
-            productionResult.rows[0].id,
-            customer || null,
           ],
         );
+
+        const newProductionId = insertProductionResult.rows[0].id;
+
+        // ----------------------------------------------
+        // 11C. CREATE ALL PRODUCTION STAGES
+        // ----------------------------------------------
+
+        for (const stageCode of PRODUCTION_STAGES) {
+          await client.query(
+            `
+            INSERT INTO production_stage_runs (
+              production_process_id,
+              stage_code,
+              input_qty,
+              status
+            )
+            VALUES ($1, $2, 0, 'PENDING')
+            ON CONFLICT (
+              production_process_id,
+              stage_code
+            )
+            DO NOTHING
+            `,
+            [newProductionId, stageCode],
+          );
+        }
       }
+    } else {
+      // No quantity/SKU change: preserve current assignment.
+      productionQty = Number(item.production_qty || 0);
+      availableStock = Number(item.opening_fg_qty || 0);
     }
 
-    // =====================================================
-    // 8. UPDATE SALES ITEM
-    // =====================================================
+    // --------------------------------------------------
+    // 12. UPDATE SALES ITEM
+    // --------------------------------------------------
+
     const isRateAdjusted =
       Number(currentRate) !== Number(item.item_rate) ||
       Number(currentAdjustment) !== Number(item.rate_adjustment);
+
     await client.query(
       `
-        UPDATE sales_items
-        SET
-          sku_code = $1,
-          item_name = $2,
-          division = $3,
-          item_qty = $4,
-          item_qty_meter = $5,
-          item_unit = $6,
-          item_rate = $7,
-          rate_adjustment = $8,
-          final_rate = $9,
-          item_amount = $10,
-          opening_fg_qty = $11,
-          production_qty = $12,
-          remarks = COALESCE($14, remarks),
-          is_rate_adjusted = CASE
+      UPDATE sales_items
+      SET
+        sku_code = $1,
+        item_name = $2,
+        division = $3,
+        item_qty = $4,
+        item_qty_meter = $5,
+        item_unit = $6,
+        item_rate = $7,
+        rate_adjustment = $8,
+        final_rate = $9,
+        item_amount = $10,
+        opening_fg_qty = $11,
+        production_qty = $12,
+        remarks = COALESCE($14, remarks),
+        is_rate_adjusted = CASE
           WHEN $15 = TRUE THEN TRUE
           WHEN $15 = FALSE THEN FALSE
           ELSE is_rate_adjusted
@@ -688,7 +826,7 @@ export const updateSalesOrderService = async ({
           ELSE rate_adjusted_by
         END,
         updated_at = NOW()
-        WHERE id = $13
+      WHERE id = $13
       `,
       [
         newSku,
@@ -710,22 +848,22 @@ export const updateSalesOrderService = async ({
       ],
     );
 
-    // =====================================================
-    // 9. UPDATE SALES ORDER HEADER
-    // =====================================================
+    // --------------------------------------------------
+    // 13. UPDATE SALES ORDER HEADER
+    // --------------------------------------------------
 
     await client.query(
       `
-        UPDATE sales_orders
-        SET
-          shipping_location = COALESCE($1, shipping_location),
-          billing_location = COALESCE($2, billing_location),
-          route = COALESCE($3, route),
-          order_received_by = $5,
-          customer = COALESCE($6, customer),
-          party_po = COALESCE($7, party_po),
-          updated_at = NOW()
-        WHERE id = $4
+      UPDATE sales_orders
+      SET
+        shipping_location = COALESCE($1, shipping_location),
+        billing_location = COALESCE($2, billing_location),
+        route = COALESCE($3, route),
+        order_received_by = COALESCE($5, order_received_by),
+        customer = COALESCE($6, customer),
+        party_po = COALESCE($7, party_po),
+        updated_at = NOW()
+      WHERE id = $4
       `,
       [
         shippinglocation ?? null,
@@ -733,39 +871,43 @@ export const updateSalesOrderService = async ({
         route ?? null,
         orderId,
         orderReceivedBy ?? null,
-        customer,
-        party_po,
+        customer ?? null,
+        party_po ?? null,
       ],
     );
 
-    // =====================================================
-    // 10. RECALCULATE ORDER TOTALS
-    // =====================================================
+    // --------------------------------------------------
+    // 14. RECALCULATE ORDER TOTALS
+    // --------------------------------------------------
 
     await client.query(
       `
-        UPDATE sales_orders
-        SET
-          total_items = (
-            SELECT COUNT(*)
-            FROM sales_items
-            WHERE sales_order_id = $1
-          ),
-          total_order_qty_meter = (
-            SELECT COALESCE(SUM(item_qty_meter), 0)
-            FROM sales_items
-            WHERE sales_order_id = $1
-          ),
-          order_amount = (
-            SELECT COALESCE(SUM(item_amount), 0)
-            FROM sales_items
-            WHERE sales_order_id = $1
-          ),
-          updated_at = NOW()
-        WHERE id = $1
+      UPDATE sales_orders
+      SET
+        total_items = (
+          SELECT COUNT(*)
+          FROM sales_items
+          WHERE sales_order_id = $1
+        ),
+        total_order_qty_meter = (
+          SELECT COALESCE(SUM(item_qty_meter), 0)
+          FROM sales_items
+          WHERE sales_order_id = $1
+        ),
+        order_amount = (
+          SELECT COALESCE(SUM(item_amount), 0)
+          FROM sales_items
+          WHERE sales_order_id = $1
+        ),
+        updated_at = NOW()
+      WHERE id = $1
       `,
       [orderId],
     );
+
+    // --------------------------------------------------
+    // 15. COMMIT
+    // --------------------------------------------------
 
     await client.query("COMMIT");
 
@@ -774,17 +916,25 @@ export const updateSalesOrderService = async ({
       message: isSkuChanged
         ? "Sales Order SKU changed successfully."
         : "Sales Order updated successfully.",
+
       so_no: soNo,
       sales_items_id: itemId,
+
       old_sku: oldSku,
       new_sku: newSku,
       sku_changed: isSkuChanged,
+
       item_qty: quantity,
       item_qty_meter: quantityInMeter,
+
+      dispatched_qty: dispatchedQty,
+      remaining_demand: remainingDemand,
+
       item_rate: currentRate,
       rate_adjustment: currentAdjustment,
       final_rate: calculatedFinalRate,
       item_amount: calculatedAmount,
+
       available_stock: availableStock,
       production_qty: productionQty,
     };

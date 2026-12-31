@@ -238,23 +238,25 @@ export const addPackedProductionTotal = async (
 
   // 6. CUSTOMER orders: allocate stock to the EXISTING reservation.
   if (orderType === "CUSTOMER") {
-    const reservationResult = await client.query(
-      `
-        SELECT
-          id,
-          sales_item_id,
-          finished_goods_id,
-          requested_qty_meter,
-          reserved_qty_meter,
-          dispatched_qty_meter,
-          released_qty_meter,
-          status
-        FROM fg_stock_reservations
-        WHERE sales_item_id = $1
-        FOR UPDATE
-      `,
-      [salesItemId],
-    );
+ const reservationResult = await client.query(
+  `
+    SELECT
+      id,
+      sales_item_id,
+      finished_goods_id,
+      requested_qty_meter,
+      reserved_qty_meter,
+      dispatched_qty_meter,
+      released_qty_meter,
+      status
+    FROM fg_stock_reservations
+    WHERE sales_item_id = $1
+      AND status <> 'RELEASED'
+    ORDER BY id
+    FOR UPDATE
+  `,
+  [salesItemId],
+);
 
     if (reservationResult.rowCount !== 1) {
       throw new Error(
@@ -582,14 +584,29 @@ export const findCycleIds = (client, soNo, skuCode) =>
     [soNo, skuCode],
   );
 
+
 export const insertProductionCycle = (
   client,
-  { production, nextCycleId, totalTarget, remainingQty },
+  {
+    production,
+    nextCycleId,
+    totalTarget,
+    remainingQty,
+    salesItemId,
+  },
 ) => {
-  console.log("production", production);
+  const mappedSalesItemId =
+    salesItemId ?? production?.sales_item_id;
+
   if (!production?.sales_order_id) {
     throw new Error(
       `Cannot create next cycle: sales_order_id missing for SO ${production?.so_no}`,
+    );
+  }
+
+  if (!mappedSalesItemId) {
+    throw new Error(
+      `Cannot create production cycle: sales_item_id missing for SO ${production?.so_no}`,
     );
   }
 
@@ -597,6 +614,7 @@ export const insertProductionCycle = (
     `
       INSERT INTO production_master (
         sales_order_id,
+        sales_item_id,
         so_no,
         cycle_id,
         sku_code,
@@ -615,13 +633,20 @@ export const insertProductionCycle = (
         first_time_production_qty
       )
       VALUES (
-        $1, $2, $3, $4, $5, $6, $7,
-        'PENDING', $8, $9, $10, 0, 0, $11, $12, 0, $13
+        $1, $2, $3, $4, $5, $6, $7, $8,
+        'PENDING', $9, $10, $11, 0, 0,
+        $12, $13, 0, $14
       )
-      RETURNING id, sales_order_id, so_no, cycle_id
+      RETURNING
+        id,
+        sales_order_id,
+        sales_item_id,
+        so_no,
+        cycle_id
     `,
     [
       production.sales_order_id,
+      mappedSalesItemId,
       production.so_no,
       nextCycleId,
       production.sku_code,
@@ -638,11 +663,29 @@ export const insertProductionCycle = (
   );
 };
 
+
+
 export const insertCycleStages = async (
   client,
   { productionId, allStages },
 ) => {
+  if (!productionId) {
+    throw new Error("Production ID is required to create stages.");
+  }
+
+  if (!Array.isArray(allStages) || allStages.length === 0) {
+    throw new Error(
+      `No production stages provided for production ID ${productionId}.`,
+    );
+  }
+
   for (const stage of allStages) {
+    if (!stage?.stage_code) {
+      throw new Error(
+        `Invalid production stage for production ID ${productionId}.`,
+      );
+    }
+
     await client.query(
       `
         INSERT INTO production_stage_runs (
@@ -658,7 +701,10 @@ export const insertCycleStages = async (
       [productionId, stage.stage_code],
     );
   }
+
+  return { success: true, productionId };
 };
+
 
 export const updateWastageToTheSalesOrder = async (
   client,

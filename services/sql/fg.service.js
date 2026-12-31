@@ -665,10 +665,9 @@ export const releaseFinishedGoodsReservation = async ({
       );
     }
 
-  
-// Mark old reservation released
-await client.query(
-  `
+    // Mark old reservation released
+    await client.query(
+      `
     UPDATE fg_stock_reservations
     SET
       released_qty_meter =
@@ -677,13 +676,570 @@ await client.query(
       updated_at = CURRENT_TIMESTAMP
     WHERE id = $2
   `,
-  [remainingQty, reservation.id],
-);
-
+      [remainingQty, reservation.id],
+    );
   }
 
   return {
     success: true,
     message: "Old FG reservation released successfully.",
   };
+};
+
+// ======================================================
+// HELPER: RECONCILE EXACTLY ONE ACTIVE FG RESERVATION
+// ======================================================
+
+export const reconcileSingleSalesItemFgReservation = async ({
+  client,
+  salesItemId,
+  finishedGoodsId,
+  requestedQty,
+  remainingDemand,
+  skuCode,
+}) => {
+  const demand = Number(remainingDemand);
+  const fullRequestedQty = Number(requestedQty);
+
+  if (
+    !salesItemId ||
+    !finishedGoodsId ||
+    !Number.isFinite(demand) ||
+    demand < 0 ||
+    !Number.isFinite(fullRequestedQty) ||
+    fullRequestedQty < 0
+  ) {
+    throw new Error("Invalid FG reservation reconciliation data.");
+  }
+
+  // 1. Lock active reservation rows.
+  const reservationResult = await client.query(
+    `
+    SELECT
+      id,
+      sales_item_id,
+      finished_goods_id,
+      requested_qty_meter,
+      reserved_qty_meter,
+      released_qty_meter,
+      dispatched_qty_meter,
+      status
+    FROM fg_stock_reservations
+    WHERE sales_item_id = $1
+      AND status <> 'RELEASED'
+    ORDER BY id
+    FOR UPDATE
+    `,
+    [salesItemId],
+  );
+
+  if (reservationResult.rows.length > 1) {
+    throw new Error(
+      `Expected one active FG reservation for Sales Item ${salesItemId}, found ${reservationResult.rows.length}. Resolve duplicate reservations before updating.`,
+    );
+  }
+
+  const reservation = reservationResult.rows[0] || null;
+
+  // 2. Lock the exact FG record.
+  const fgResult = await client.query(
+    `
+    SELECT
+      id,
+      sku_code,
+      division,
+      available_qty_meter,
+      reserved_qty_meter
+    FROM finished_goods
+    WHERE id = $1
+    FOR UPDATE
+    `,
+    [finishedGoodsId],
+  );
+
+  if (fgResult.rowCount !== 1) {
+    throw new Error(`Finished Goods record not found for SKU ${skuCode}.`);
+  }
+
+  const fg = fgResult.rows[0];
+
+  // 3. If no reservation exists, create exactly one.
+  if (!reservation) {
+    if (fullRequestedQty - demand > 0.001) {
+      throw new Error(
+        `Sales Item ${salesItemId} has dispatched quantity but no active FG reservation. Resolve reservation data before updating.`,
+      );
+    }
+    if (demand <= 0.001) {
+      return {
+        reservedQty: 0,
+        waitingQty: 0,
+        productionQty: 0,
+      };
+    }
+
+    const result = await reserveFinishedGoodsStock({
+      client,
+      salesItemId,
+      finishedGoodsId,
+      quantity: fullRequestedQty,
+      skuCode,
+    });
+
+    return {
+      reservedQty: result.reservedQty,
+      waitingQty: result.waitingQty,
+      productionQty: result.waitingQty,
+    };
+  }
+
+  // 4. Existing reservation must belong to this FG record.
+  if (Number(reservation.finished_goods_id) !== Number(finishedGoodsId)) {
+    throw new Error(
+      `Reservation ${reservation.id} belongs to another Finished Goods record. SKU change must release the old reservation first.`,
+    );
+  }
+
+  const reserved = Number(reservation.reserved_qty_meter || 0);
+  const released = Number(reservation.released_qty_meter || 0);
+  const dispatched = Number(reservation.dispatched_qty_meter || 0);
+
+  const outstanding = Math.max(reserved - released - dispatched, 0);
+
+  // 5. Never allow the new remaining demand below dispatch.
+  // The service validates this before calling this helper.
+  let newReservedTotal = reserved;
+  let newReleasedTotal = released;
+  let finalOutstanding = outstanding;
+
+  // 6. Quantity reduced: release excess from the SAME reservation.
+  if (outstanding > demand + 0.001) {
+    const releaseQty = outstanding - demand;
+
+    const releaseResult = await client.query(
+      `
+      UPDATE finished_goods
+      SET
+        reserved_qty_meter =
+          COALESCE(reserved_qty_meter, 0) - $1,
+        available_qty_meter =
+          COALESCE(available_qty_meter, 0) + $1,
+        updated_at = NOW()
+      WHERE id = $2
+        AND COALESCE(reserved_qty_meter, 0) >= $1
+      RETURNING id
+      `,
+      [releaseQty, finishedGoodsId],
+    );
+
+    if (releaseResult.rowCount !== 1) {
+      throw new Error(`Unable to release excess FG stock for SKU ${skuCode}.`);
+    }
+
+    newReleasedTotal += releaseQty;
+    finalOutstanding -= releaseQty;
+  }
+
+  // 7. Quantity increased: allocate available stock
+  // and increase reserved_qty on the SAME reservation.
+  if (finalOutstanding < demand - 0.001) {
+    const stockNeeded = demand - finalOutstanding;
+
+    const available = Math.max(Number(fg.available_qty_meter || 0), 0);
+
+    const allocateQty = Math.min(stockNeeded, available);
+
+    if (allocateQty > 0.001) {
+      const allocationResult = await client.query(
+        `
+        UPDATE finished_goods
+        SET
+          available_qty_meter =
+            COALESCE(available_qty_meter, 0) - $1,
+          reserved_qty_meter =
+            COALESCE(reserved_qty_meter, 0) + $1,
+          updated_at = NOW()
+        WHERE id = $2
+          AND COALESCE(available_qty_meter, 0) >= $1
+        RETURNING id
+        `,
+        [allocateQty, finishedGoodsId],
+      );
+
+      if (allocationResult.rowCount !== 1) {
+        throw new Error(`FG stock allocation failed for SKU ${skuCode}.`);
+      }
+
+      newReservedTotal += allocateQty;
+      finalOutstanding += allocateQty;
+    }
+  }
+
+  // 8. Update the SAME reservation row.
+  const waitingQty = Math.max(demand - finalOutstanding, 0);
+
+  let newStatus = "RESERVED";
+
+  if (finalOutstanding <= 0.001) {
+    newStatus =
+      dispatched > 0.001 ? "PARTIALLY_DISPATCHED" : "WAITING_FOR_STOCK";
+  } else if (dispatched > 0.001) {
+    newStatus = "PARTIALLY_DISPATCHED";
+  }
+
+  await client.query(
+    `
+    UPDATE fg_stock_reservations
+    SET
+      requested_qty_meter = $1,
+      reserved_qty_meter = $2,
+      released_qty_meter = $3,
+      status = $4,
+      updated_at = NOW()
+    WHERE id = $5
+    `,
+    [
+      fullRequestedQty,
+      newReservedTotal,
+      newReleasedTotal,
+      newStatus,
+      reservation.id,
+    ],
+  );
+
+  return {
+    reservedQty: finalOutstanding,
+    waitingQty,
+    productionQty: waitingQty,
+    reservationId: reservation.id,
+  };
+};
+
+// ======================================================
+// HELPER 1: GET OUTSTANDING FG RESERVED QUANTITY
+// ======================================================
+
+export const getSalesItemOutstandingReservedQty = async (
+  client,
+  salesItemId,
+) => {
+  const result = await client.query(
+    `
+    SELECT COALESCE(
+      SUM(
+        GREATEST(
+          COALESCE(
+            remaining_reserved_qty_meter,
+            COALESCE(reserved_qty_meter, 0)
+              - COALESCE(released_qty_meter, 0)
+              - COALESCE(dispatched_qty_meter, 0)
+          ),
+          0
+        )
+      ),
+      0
+    ) AS qty
+    FROM fg_stock_reservations
+    WHERE sales_item_id = $1
+      AND status <> 'RELEASED'
+    `,
+    [salesItemId],
+  );
+
+  return Number(result.rows[0]?.qty || 0);
+};
+
+// ======================================================
+// HELPER 2: RELEASE OUTSTANDING FG RESERVATIONS
+// Dispatched quantity is never released.
+// ======================================================
+
+export const releaseSalesItemOutstandingReservations = async (
+  client,
+  salesItemId,
+  qtyToRelease,
+) => {
+  let remainingToRelease = Number(qtyToRelease || 0);
+
+  if (remainingToRelease <= 0.001) return;
+
+  const reservationResult = await client.query(
+    `
+    SELECT
+      id,
+      finished_goods_id,
+      reserved_qty_meter,
+      released_qty_meter,
+      dispatched_qty_meter,
+      remaining_reserved_qty_meter
+    FROM fg_stock_reservations
+    WHERE sales_item_id = $1
+      AND status <> 'RELEASED'
+    ORDER BY id DESC
+    FOR UPDATE
+    `,
+    [salesItemId],
+  );
+
+  // Lock all related FG rows in a consistent order.
+  const fgIds = [
+    ...new Set(
+      reservationResult.rows
+        .map((row) => Number(row.finished_goods_id))
+        .filter(Boolean),
+    ),
+  ].sort((a, b) => a - b);
+
+  if (fgIds.length) {
+    await client.query(
+      `
+      SELECT id
+      FROM finished_goods
+      WHERE id = ANY($1::BIGINT[])
+      ORDER BY id
+      FOR UPDATE
+      `,
+      [fgIds],
+    );
+  }
+
+  for (const reservation of reservationResult.rows) {
+    if (remainingToRelease <= 0.001) break;
+
+    const reserved = Number(reservation.reserved_qty_meter || 0);
+    const released = Number(reservation.released_qty_meter || 0);
+    const dispatched = Number(reservation.dispatched_qty_meter || 0);
+
+    const outstanding = Math.max(
+      Number(
+        reservation.remaining_reserved_qty_meter ??
+          reserved - released - dispatched,
+      ),
+      0,
+    );
+
+    if (outstanding <= 0.001) {
+      continue;
+    }
+
+    const releaseQty = Math.min(outstanding, remainingToRelease);
+
+    const fgResult = await client.query(
+      `
+      UPDATE finished_goods
+      SET
+        reserved_qty_meter =
+          GREATEST(COALESCE(reserved_qty_meter, 0) - $1, 0),
+        available_qty_meter =
+          COALESCE(available_qty_meter, 0) + $1,
+        updated_at = NOW()
+      WHERE id = $2
+      RETURNING id
+      `,
+      [releaseQty, reservation.finished_goods_id],
+    );
+
+    if (!fgResult.rows.length) {
+      throw new Error(
+        `Finished Goods record ${reservation.finished_goods_id} not found.`,
+      );
+    }
+
+    const newReleased = released + releaseQty;
+    const newOutstanding = outstanding - releaseQty;
+
+    await client.query(
+      `
+      UPDATE fg_stock_reservations
+      SET
+        released_qty_meter = $1,
+        status = CASE
+          WHEN $2 <= 0.001 AND $3 > 0 THEN 'PARTIALLY_DISPATCHED'
+          WHEN $2 <= 0.001 THEN 'RELEASED'
+          ELSE 'RESERVED'
+        END,
+        updated_at = NOW()
+      WHERE id = $4
+      `,
+      [newReleased, newOutstanding, dispatched, reservation.id],
+    );
+
+    remainingToRelease -= releaseQty;
+  }
+
+  if (remainingToRelease > 0.001) {
+    throw new Error(
+      `Could not release complete reservation quantity. Remaining: ${remainingToRelease} meters.`,
+    );
+  }
+};
+
+// ======================================================
+// HELPER 3: CLOSE OLD WAITING RESERVATIONS
+// ======================================================
+export const closeSalesItemWaitingReservations = async (
+  client,
+  salesItemId,
+) => {
+  await client.query(
+    `
+    UPDATE fg_stock_reservations
+    SET
+      status = 'RELEASED',
+      updated_at = NOW()
+    WHERE sales_item_id = $1
+      AND status = 'WAITING_FOR_STOCK'
+    `,
+    [salesItemId],
+  );
+};
+
+// ======================================================
+// HELPER 4: CHECK PRODUCTION NOT STARTED
+// Includes direct + legacy production cycles.
+// ======================================================
+export const assertSalesItemProductionNotStarted = async ({
+  client,
+  salesItemId,
+  salesOrderId,
+  skuCode,
+}) => {
+  const productionResult = await client.query(
+    `
+    SELECT *
+    FROM production_master
+    WHERE sales_order_id = $1
+      AND UPPER(TRIM(sku_code)) = $2
+      AND (
+        sales_item_id = $3
+        OR sales_item_id IS NULL
+      )
+    ORDER BY id
+    FOR UPDATE
+    `,
+    [salesOrderId, skuCode, salesItemId],
+  );
+
+  const productionRows = productionResult.rows;
+
+  const legacyRows = productionRows.filter((row) => row.sales_item_id == null);
+
+  // Legacy cycles can only be assigned safely when one matching
+  // sales item exists for this SO + SKU.
+  if (legacyRows.length) {
+    const itemCountResult = await client.query(
+      `
+      SELECT COUNT(*)::INT AS count
+      FROM sales_items
+      WHERE sales_order_id = $1
+        AND UPPER(TRIM(sku_code)) = $2
+      `,
+      [salesOrderId, skuCode],
+    );
+
+    if (Number(itemCountResult.rows[0]?.count || 0) !== 1) {
+      throw new Error(
+        `Legacy production cycles for ${skuCode} cannot be safely mapped. Please map sales_item_id before updating this Sales Order.`,
+      );
+    }
+  }
+
+  const productionIds = productionRows.map((row) => row.id);
+
+  let stageRows = [];
+
+  if (productionIds.length) {
+    const stageResult = await client.query(
+      `
+      SELECT *
+      FROM production_stage_runs
+      WHERE production_process_id = ANY($1::BIGINT[])
+      ORDER BY production_process_id, id
+      FOR UPDATE
+      `,
+      [productionIds],
+    );
+
+    stageRows = stageResult.rows;
+  }
+
+  const stagesByProduction = new Map();
+
+  for (const stage of stageRows) {
+    const key = String(stage.production_process_id);
+
+    if (!stagesByProduction.has(key)) {
+      stagesByProduction.set(key, []);
+    }
+
+    stagesByProduction.get(key).push(stage);
+  }
+
+  const startedCycle = productionRows.find((cycle) => {
+    const stages = stagesByProduction.get(String(cycle.id)) || [];
+
+    const stageStarted = stages.some(
+      (stage) =>
+        stage.started_at ||
+        Number(stage.processed_qty || 0) > 0 ||
+        Number(stage.accepted_qty || 0) > 0 ||
+        Number(stage.released_qty || 0) > 0,
+    );
+
+    const cycleStarted =
+      Number(cycle.actual_cycle_production_qty || 0) > 0 ||
+      Number(cycle.total_production_qty || 0) > 0 ||
+      ["IN_PROGRESS", "COMPLETED"].includes(
+        String(cycle.status || "")
+          .trim()
+          .toUpperCase(),
+      );
+
+    return stageStarted || cycleStarted;
+  });
+
+  if (startedCycle) {
+    throw new Error(
+      `Production has already started in cycle ${startedCycle.cycle_id}. Sales Order quantity/SKU cannot be changed.`,
+    );
+  }
+
+  return {
+    productionRows,
+    productionIds,
+  };
+};
+
+// ======================================================
+// HELPER 5: CANCEL UNSTARTED PRODUCTION CYCLES
+// ======================================================
+export const cancelUnstartedSalesItemProduction = async (
+  client,
+  productionIds,
+) => {
+  if (!productionIds?.length) return;
+
+  await client.query(
+    `
+    UPDATE production_stage_runs
+    SET
+      status = 'CANCELLED',
+      updated_at = NOW()
+    WHERE production_process_id = ANY($1::BIGINT[])
+      AND UPPER(COALESCE(status, 'PENDING')) = 'PENDING'
+    `,
+    [productionIds],
+  );
+
+  await client.query(
+    `
+    UPDATE production_master
+    SET
+      status = 'CANCELLED',
+      cycle_remaining_production_qty = 0,
+      updated_at = NOW()
+    WHERE id = ANY($1::BIGINT[])
+    `,
+    [productionIds],
+  );
 };
