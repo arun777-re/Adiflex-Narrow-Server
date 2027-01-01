@@ -102,7 +102,7 @@ export const getAllProduction = async (req, res) => {
       COALESCE(pm.production_target_qty, 0) > 0
       AND (
         $1 = 'all'
-        OR LOWER(pm.division) = $1
+        OR LOWER(TRIM(pm.division)) = $1
       )
 
       ORDER BY 
