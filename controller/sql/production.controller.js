@@ -99,8 +99,11 @@ export const getAllProduction = async (req, res) => {
       ) stage_data ON TRUE
 
       WHERE
+      COALESCE(pm.production_target_qty, 0) > 0
+      AND (
         $1 = 'all'
         OR LOWER(pm.division) = $1
+      )
 
       ORDER BY 
       CASE 
